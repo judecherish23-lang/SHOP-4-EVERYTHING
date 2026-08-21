@@ -4,7 +4,7 @@ export async function POST(req: Request) {
   try {
     const { messages, storeName } = await req.json();
 
-    const groqApiKey = process.env.GROQ_API_KEY;
+    const groqApiKey = process.env.GROQ_API_KEY || process.env.NEXT_PUBLIC_GROQ_API_KEY;
     if (!groqApiKey) {
       return NextResponse.json({ error: 'API key not configured' }, { status: 500 });
     }
@@ -23,7 +23,7 @@ export async function POST(req: Request) {
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({
-        model: 'llama-3.3-70b-versatile',
+        model: 'openai/gpt-oss-20b',
         messages: [systemPrompt, ...messages],
         max_tokens: 512
       })

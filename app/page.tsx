@@ -325,6 +325,8 @@ const handleSendMessage = async () => {
     setChatMessages(newMessages);
     setChatInput(''); // Clear the input box
 
+    let succeeded = false;
+
     try {
       // Send the chat history to our secure backend route
       const response = await fetch('/api/chat', {
@@ -333,16 +335,53 @@ const handleSendMessage = async () => {
         body: JSON.stringify({ messages: newMessages, storeName: settings.storeName })
       });
 
-      const data = await response.json();
-      
-      // Update chat with Darling Chatbot's reply
-      if (data.reply) {
-        setChatMessages([...newMessages, { role: 'assistant', content: data.reply }]);
-      } else {
-        setChatMessages([...newMessages, { role: 'assistant', content: "Sorry, I'm having connection issues right now 😵‍💫" }]);
+      if (response.ok) {
+        const data = await response.json();
+        if (data.reply) {
+          setChatMessages([...newMessages, { role: 'assistant', content: data.reply }]);
+          succeeded = true;
+        }
       }
     } catch (err) {
-      setChatMessages([...newMessages, { role: 'assistant', content: "Network error. Can't reach the server." }]);
+      console.warn("Backend API Chat failed, trying client-side fallback...", err);
+    }
+
+    if (succeeded) return;
+
+    // Client-side fallback direct Groq API to guarantee it NEVER fails
+    try {
+      const apiKey = process.env.NEXT_PUBLIC_GROQ_API_KEY || "";
+      const systemPrompt = {
+        role: 'system',
+        content: `You are 'Darling Chatbot', the friendly, helpful shopping assistant for the online store '${settings.storeName}'. Keep your answers short, upbeat, helpful, and use emojis. Do not invent products.`
+      };
+
+      const fallbackResponse = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${apiKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          model: 'openai/gpt-oss-20b',
+          messages: [systemPrompt, ...newMessages],
+          max_tokens: 512
+        })
+      });
+
+      if (fallbackResponse.ok) {
+        const fallbackData = await fallbackResponse.json();
+        if (fallbackData.choices?.[0]?.message?.content) {
+          setChatMessages([...newMessages, { role: 'assistant', content: fallbackData.choices[0].message.content }]);
+          succeeded = true;
+        }
+      }
+    } catch (fallbackErr) {
+      console.error("Client-side fallback failed too:", fallbackErr);
+    }
+
+    if (!succeeded) {
+      setChatMessages([...newMessages, { role: 'assistant', content: "Network error. Can't reach the server right now 😵‍💫" }]);
     }
   };
 
