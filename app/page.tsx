@@ -92,7 +92,9 @@ interface CartItem {
   quantity: number;
   selectedColorImage?: string;
   selectedColorIndex?: number;
-  addedAt?: string; // New: Tracks exactly when an item was added
+  addedAt?: string; // Tracks exactly when an item was added
+  isPaid?: boolean; // Marks items already paid for by the user
+  paidAt?: string;  // Timestamp when payment was clicked
 }
 
 interface User {
@@ -270,6 +272,8 @@ const [tickerEditText, setTickerEditText] = useState('');
   const [authEmail, setAuthEmail] = useState('');
   const [authPassword, setAuthPassword] = useState('');
   const [rememberMe, setRememberMe] = useState(true);
+  const [isAuthLoading, setIsAuthLoading] = useState(false);
+  const [authFeedback, setAuthFeedback] = useState<{ type: 'error' | 'success'; message: string } | null>(null);
 
   // Modals for Upload / Edit & Multi-Image Color Variant Viewer
   const [isUploadOpen, setIsUploadOpen] = useState(false);
@@ -615,14 +619,30 @@ const handleSendMessage = async () => {
     // 1. Save locally for the user
     localStorage.setItem('shop4everything_cart', JSON.stringify(cart));
     
-    // 2. Secretly sync to the cloud for admins to monitor
+    // 2. Sync live cart to the cloud for admins to monitor accurately
     if (currentUser && currentUser.email) {
       supabase.from('store_users')
         .update({ current_cart: cart })
         .eq('email', currentUser.email)
-        .then();
+        .then(() => {
+          setRegisteredUsers(prev =>
+            prev.map(u => u.email === currentUser.email ? { ...u, current_cart: cart } : u)
+          );
+        });
     }
   }, [cart, currentUser]);
+
+  // Auto-refresh Live User Carts every 10s while admin is viewing them
+  useEffect(() => {
+    if (!isDashboardOpen || dashboardSection !== 'user_carts' || currentUser?.role !== 'admin') return;
+    const refreshUsers = async () => {
+      const { data } = await supabase.from('store_users').select('*');
+      if (data) setRegisteredUsers(data as User[]);
+    };
+    refreshUsers();
+    const interval = setInterval(refreshUsers, 10000);
+    return () => clearInterval(interval);
+  }, [isDashboardOpen, dashboardSection, currentUser]);
 
 // --- MOBILE HARDWARE BACK BUTTON INTERCEPTOR ---
   const anyModalOpen = isCartOpen || isDashboardOpen || isCheckoutModalOpen || isChatOpen || isUploadOpen || !!editingProduct || !!viewingProductImages || isLoginOpen;
@@ -682,53 +702,61 @@ const handleSendMessage = async () => {
     }
   };
 
-  // --- AUTHENTICATION: NATIVE SUPABASE AUTH & WELCOME EMAIL ---
+  // --- AUTHENTICATION: FAST, SMOOTH SUPABASE AUTH & NON-BLOCKING WELCOME EMAIL ---
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!authEmail || !authPassword) {
-      alert('Please enter both email and password.');
+    if (isAuthLoading) return;
+    setAuthFeedback(null);
+
+    if (!authEmail.trim() || !authPassword) {
+      setAuthFeedback({ type: 'error', message: 'Please enter both email and password.' });
       return;
     }
 
     const emailClean = authEmail.trim().toLowerCase();
     const isAdmin = adminEmails.includes(emailClean);
+    setIsAuthLoading(true);
 
-    let loggedUser: User;
+    try {
+      let loggedUser: User;
 
-    if (authMode === 'register') {
-      const { data: authData, error: authError } = await supabase.auth.signUp({
-        email: emailClean,
-        password: authPassword,
-      });
-
-      if (authError) {
-        alert('Registration error: ' + authError.message);
-        return;
-      }
-
-      const { data: existingUser } = await supabase.from('store_users').select('*').eq('email', emailClean).maybeSingle();
-
-      if (existingUser) {
-        loggedUser = existingUser as User;
-      } else {
-        loggedUser = {
+      if (authMode === 'register') {
+        const { data: authData, error: authError } = await supabase.auth.signUp({
           email: emailClean,
-          role: isAdmin ? 'admin' : 'buyer',
-          isEligibleToUpload: isAdmin
-        };
+          password: authPassword,
+        });
 
-        const { error: insertError } = await supabase.from('store_users').upsert([loggedUser], { onConflict: 'email' });
-        if (insertError) {
-          alert('Database profile error: ' + insertError.message);
+        if (authError) {
+          setAuthFeedback({ type: 'error', message: authError.message });
           return;
         }
-        
-        const { data: freshUsers } = await supabase.from('store_users').select('*');
-        if (freshUsers) setRegisteredUsers(freshUsers as User[]);
-      }
-      
-      try {
-        await fetch('/api/send-email', {
+
+        const { data: existingUser } = await supabase
+          .from('store_users')
+          .select('*')
+          .eq('email', emailClean)
+          .maybeSingle();
+
+        if (existingUser) {
+          loggedUser = existingUser as User;
+        } else {
+          loggedUser = {
+            email: emailClean,
+            role: isAdmin ? 'admin' : 'buyer',
+            isEligibleToUpload: isAdmin
+          };
+          const { error: insertError } = await supabase
+            .from('store_users')
+            .upsert([loggedUser], { onConflict: 'email' });
+          if (insertError) {
+            setAuthFeedback({ type: 'error', message: 'Profile error: ' + insertError.message });
+            return;
+          }
+          setRegisteredUsers(prev => (prev.some(u => u.email === emailClean) ? prev : [...prev, loggedUser]));
+        }
+
+        // Send welcome email in background so registration finishes instantaneously
+        fetch('/api/send-email', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -738,62 +766,78 @@ const handleSendMessage = async () => {
             type: 'welcome',
             storeName: settings.storeName
           })
+        }).catch(() => {});
+
+        // If Supabase returned an active session, sign in immediately without extra steps
+        if (authData?.session) {
+          setCurrentUser(loggedUser);
+          if (rememberMe) {
+            localStorage.setItem('shop4everything_user', JSON.stringify(loggedUser));
+          } else {
+            sessionStorage.setItem('shop4everything_user', JSON.stringify(loggedUser));
+          }
+          setIsLoginOpen(false);
+          setAuthEmail('');
+          setAuthPassword('');
+          setAuthFeedback(null);
+          return;
+        }
+
+        setAuthFeedback({
+          type: 'success',
+          message: `Account created! Check ${emailClean} to verify, or sign in below.`
         });
-      } catch (err) {
-        console.error("Welcome email failed to send.");
-      }
-      
-      alert(`🎉 Registration successful! A verification and welcome email have been sent directly to ${emailClean}.`);
-      setAuthMode('login');
-      return;
-
-    } else {
-      const { data: authData, error: authError } = await supabase.auth.signInWithPassword({
-        email: emailClean,
-        password: authPassword,
-      });
-
-      if (authError) {
-        alert('Login failed: ' + authError.message);
+        setAuthMode('login');
         return;
+      } else {
+        const { error: authError } = await supabase.auth.signInWithPassword({
+          email: emailClean,
+          password: authPassword,
+        });
+
+        if (authError) {
+          setAuthFeedback({ type: 'error', message: authError.message });
+          return;
+        }
+
+        const { data: existingUser } = await supabase
+          .from('store_users')
+          .select('*')
+          .eq('email', emailClean)
+          .maybeSingle();
+
+        loggedUser = (existingUser as User) || {
+          email: emailClean,
+          role: isAdmin ? 'admin' : 'buyer',
+          isEligibleToUpload: isAdmin
+        };
+
+        if (!existingUser) {
+          supabase.from('store_users').upsert([loggedUser], { onConflict: 'email' }).then();
+        } else if (isAdmin && loggedUser.role !== 'admin') {
+          loggedUser = { ...loggedUser, role: 'admin', isEligibleToUpload: true };
+          supabase.from('store_users').update({ role: 'admin', isEligibleToUpload: true }).eq('email', emailClean).then();
+        }
+
+        if ((existingUser as any)?.wishlist) {
+          setWishlist((existingUser as any).wishlist);
+        }
+
+        setCurrentUser(loggedUser);
+        if (rememberMe) {
+          localStorage.setItem('shop4everything_user', JSON.stringify(loggedUser));
+        } else {
+          sessionStorage.setItem('shop4everything_user', JSON.stringify(loggedUser));
+        }
+
+        setIsLoginOpen(false);
+        setAuthEmail('');
+        setAuthPassword('');
+        setAuthFeedback(null);
       }
-
-      const { data: existingUser } = await supabase.from('store_users').select('*').eq('email', emailClean).maybeSingle();
-
-      loggedUser = (existingUser as User) || {
-        email: emailClean,
-        role: isAdmin ? 'admin' : 'buyer',
-        isEligibleToUpload: isAdmin
-      };
-
-      if (!existingUser) {
-        await supabase.from('store_users').upsert([loggedUser], { onConflict: 'email' });
-      }
-
-      if (isAdmin && loggedUser.role !== 'admin') {
-        loggedUser.role = 'admin';
-        loggedUser.isEligibleToUpload = true;
-        await supabase.from('store_users').update({ role: 'admin', isEligibleToUpload: true }).eq('email', emailClean);
-      }
-
-      alert(`Welcome back, ${emailClean}!`);
-      const { data: userData } = await supabase.from('store_users').select('wishlist').eq('email', emailClean).single();
-      if (userData?.wishlist) {
-        setWishlist(userData.wishlist);
-      }
+    } finally {
+      setIsAuthLoading(false);
     }
-
-    setCurrentUser(loggedUser);
-    
-    if (rememberMe) {
-      localStorage.setItem('shop4everything_user', JSON.stringify(loggedUser));
-    } else {
-      sessionStorage.setItem('shop4everything_user', JSON.stringify(loggedUser));
-    }
-
-    setIsLoginOpen(false);
-    setAuthEmail('');
-    setAuthPassword('');
   };
 
   const handleLogout = async () => {
@@ -955,42 +999,56 @@ const handleSendMessage = async () => {
 
   // --- CART ---
   const addToCart = (product: Product, customImage?: string, colorIndex?: number) => {
-  const targetImage = customImage || product.image;
-  const targetIndex = colorIndex !== undefined ? colorIndex : 1;
-  
-  setCart(prev => {
-    const existing = prev.find(item => item.product.id === product.id && item.selectedColorImage === targetImage);
-    if (existing) {
-      return prev.map(item => (item.product.id === product.id && item.selectedColorImage === targetImage) 
-        ? { ...item, quantity: item.quantity + 1, addedAt: new Date().toISOString() } 
-        : item
-      );
-    }
-    return [...prev, { 
-      product, 
-      quantity: 1, 
-      selectedColorImage: targetImage, 
-      selectedColorIndex: targetIndex, 
-      addedAt: new Date().toISOString() 
-    }];
-  });
-  setIsCartOpen(true);
-};
+    const targetImage = customImage || product.image;
+    const targetIndex = colorIndex !== undefined ? colorIndex : 1;
 
-  const updateQuantity = (productId: number, delta: number) => {
-    setCart(prev => prev.map(item => item.product.id === productId ? { ...item, quantity: item.quantity + delta } : item).filter(i => i && i.quantity > 0) as CartItem[]);
+    setCart(prev => {
+      const existing = prev.find(
+        item => !item.isPaid && item.product.id === product.id && item.selectedColorImage === targetImage
+      );
+      if (existing) {
+        return prev.map(item =>
+          (!item.isPaid && item.product.id === product.id && item.selectedColorImage === targetImage)
+            ? { ...item, quantity: item.quantity + 1, addedAt: new Date().toISOString() }
+            : item
+        );
+      }
+      return [...prev, {
+        product,
+        quantity: 1,
+        selectedColorImage: targetImage,
+        selectedColorIndex: targetIndex,
+        addedAt: new Date().toISOString(),
+        isPaid: false
+      }];
+    });
+    setIsCartOpen(true);
   };
 
-  const removeFromCart = (productId: number) => setCart(prev => prev.filter(item => item.product.id !== productId));
+  const updateQuantity = (productId: number, delta: number, isPaidItem: boolean = false) => {
+    setCart(prev =>
+      prev
+        .map(item =>
+          (item.product.id === productId && Boolean(item.isPaid) === isPaidItem)
+            ? { ...item, quantity: item.quantity + delta }
+            : item
+        )
+        .filter(i => i && i.quantity > 0) as CartItem[]
+    );
+  };
 
-  const totalCartCount = cart.reduce((sum, item) => sum + item.quantity, 0);
-  const cartSubtotal = cart.reduce((sum, item) => sum + item.product.price * item.quantity, 0);
+  const removeFromCart = (productId: number, isPaidItem: boolean = false) =>
+    setCart(prev => prev.filter(item => !(item.product.id === productId && Boolean(item.isPaid) === isPaidItem)));
+
+  const unpaidCart = cart.filter(item => !item.isPaid);
+  const totalCartCount = unpaidCart.reduce((sum, item) => sum + item.quantity, 0);
+  const cartSubtotal = unpaidCart.reduce((sum, item) => sum + item.product.price * item.quantity, 0);
   const grandTotal = cartSubtotal > 0 ? cartSubtotal + settings.deliveryFee : 0;
 
   const generateWhatsAppLink = (phoneNumber: string) => {
-    if (cart.length === 0) return '#';
+    if (unpaidCart.length === 0) return '#';
     let text = `🛍️ *NEW ORDER FROM ${settings.storeName}*\n------------------------------------\n`;
-    cart.forEach((item, index) => {
+    unpaidCart.forEach((item, index) => {
       const colorLabel = item.selectedColorIndex ? ` [Color: Image ${item.selectedColorIndex}]` : '';
       text += `${index + 1}. *${item.product.title}*${colorLabel}\n   • Qty: ${item.quantity}\n   • Price: ${settings.currencySymbol}${(item.product.price * item.quantity).toLocaleString()}\n`;
     });
@@ -1919,43 +1977,77 @@ const handleSendMessage = async () => {
 {/* ===== LIVE USER CARTS (ADMIN ONLY) ===== */}
 {dashboardSection === 'user_carts' && isUserAdmin && (
   <div>
-    <div style={{ fontSize: '0.8rem', fontWeight: '900', color: '#581c87', marginBottom: '8px' }}>Live User Carts (Real-Time)</div>
-    <p style={{ fontSize: '0.75rem', color: '#94a3b8', marginBottom: '12px' }}>Tap a user to see exactly what they are adding to their cart right now.</p>
+    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
+      <div style={{ fontSize: '0.8rem', fontWeight: '900', color: '#9333ea' }}>Live User Carts (Real-Time)</div>
+      <button
+        type="button"
+        onClick={async () => {
+          const { data } = await supabase.from('store_users').select('*');
+          if (data) setRegisteredUsers(data as User[]);
+        }}
+        style={{ background: '#3b0764', color: '#fff', border: '1px solid #581c87', borderRadius: '8px', padding: '4px 10px', fontSize: '0.7rem', fontWeight: '800', cursor: 'pointer' }}
+      >
+        🔄 Refresh
+      </button>
+    </div>
+    <p style={{ fontSize: '0.75rem', color: '#94a3b8', marginBottom: '12px' }}>Tap a user to see their currently selected items vs items marked with a PAID tag.</p>
     
     <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
       {registeredUsers.map((u) => {
         const userCart = u.current_cart || [];
+        const selectedCount = userCart.filter(i => !i.isPaid).reduce((sum, i) => sum + i.quantity, 0);
+        const paidCount = userCart.filter(i => i.isPaid).reduce((sum, i) => sum + i.quantity, 0);
         const isExpanded = selectedUserCart === u.email;
         
         return (
           <div key={u.email} style={{ padding: '10px', borderRadius: '12px', background: 'rgba(255,255,255,0.05)', border: isExpanded ? '1px solid #9333ea' : '1px solid transparent' }}>
             <div 
               onClick={() => setSelectedUserCart(isExpanded ? null : u.email)}
-              style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer' }}
+              style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer', gap: '8px' }}
             >
-              <div style={{ fontWeight: '800', fontSize: '0.85rem' }}>{u.email}</div>
-              <div style={{ fontSize: '0.75rem', fontWeight: 'bold', color: userCart.length > 0 ? '#581c87' : '#94a3b8' }}>
-                {userCart.length} Items
+              <div style={{ fontWeight: '800', fontSize: '0.85rem', overflow: 'hidden', textOverflow: 'ellipsis' }}>{u.email}</div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexShrink: 0 }}>
+                <span style={{ fontSize: '0.72rem', fontWeight: 'bold', color: selectedCount > 0 ? '#9333ea' : '#94a3b8' }}>
+                  {selectedCount} Selected
+                </span>
+                {paidCount > 0 && (
+                  <span style={{ fontSize: '0.66rem', fontWeight: '900', background: '#581c87', color: '#fff', padding: '2px 7px', borderRadius: '999px' }}>
+                    {paidCount} PAID
+                  </span>
+                )}
               </div>
             </div>
 
             {isExpanded && (
               <div style={{ marginTop: '12px', borderTop: '1px solid rgba(255,255,255,0.1)', paddingTop: '10px' }}>
                 {userCart.length === 0 ? (
-                  <p style={{ fontSize: '0.75rem', color: '#581c87', margin: 0 }}>This user's cart is currently empty.</p>
+                  <p style={{ fontSize: '0.75rem', color: '#94a3b8', margin: 0 }}>This user's cart is currently empty.</p>
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                     {userCart.map((item, idx) => (
-                      <div key={idx} style={{ background: 'rgba(0,0,0,0.3)', padding: '8px', borderRadius: '8px', display: 'flex', gap: '8px', alignItems: 'center' }}>
+                      <div key={idx} style={{ background: item.isPaid ? 'rgba(88,28,135,0.18)' : 'rgba(0,0,0,0.35)', padding: '8px', borderRadius: '8px', display: 'flex', gap: '8px', alignItems: 'center', border: item.isPaid ? '1px solid rgba(147,51,234,0.4)' : '1px solid rgba(255,255,255,0.08)' }}>
                         <img 
                           src={item.selectedColorImage || item.product.image} 
                           alt={item.product.title}
                           style={{ width: '40px', height: '40px', borderRadius: '6px', objectFit: 'cover', border: '1px solid rgba(255,255,255,0.2)' }}
                         />
                         <div style={{ flex: 1 }}>
-                          <div style={{ fontWeight: 'bold', fontSize: '0.8rem' }}>{item.product.title} (Qty: {item.quantity})</div>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                            <span style={{ fontWeight: 'bold', fontSize: '0.8rem' }}>{item.product.title} (Qty: {item.quantity})</span>
+                            {item.isPaid ? (
+                              <span style={{ fontSize: '0.62rem', fontWeight: '900', background: '#581c87', color: '#fff', padding: '2px 6px', borderRadius: '6px', letterSpacing: '0.5px' }}>
+                                ✓ PAID
+                              </span>
+                            ) : (
+                              <span style={{ fontSize: '0.62rem', fontWeight: '800', background: 'rgba(255,255,255,0.1)', color: '#cbd5e1', padding: '2px 6px', borderRadius: '6px' }}>
+                                SELECTED
+                              </span>
+                            )}
+                          </div>
                           <div style={{ fontSize: '0.65rem', color: '#9333ea', marginTop: '4px' }}>
-                            ⏱️ Added: {item.addedAt ? new Date(item.addedAt).toLocaleString() : 'Just now'}
+                            {item.isPaid && item.paidAt
+                              ? `✓ Paid: ${new Date(item.paidAt).toLocaleString()}`
+                              : `⏱️ Added: ${item.addedAt ? new Date(item.addedAt).toLocaleString() : 'Just now'}`}
                           </div>
                         </div>
                       </div>
@@ -2142,21 +2234,30 @@ const handleSendMessage = async () => {
               {cart.length === 0 ? (
                 <div style={{ textAlign: 'center', margin: 'auto 0', color: isDark ? '#94a3b8' : '#64748b' }}>🛒 Your cart is empty.<br/>Browse items and add to cart!</div>
               ) : (
-                cart.map(item => (
-                  <div key={item.product.id} style={{ display: 'flex', gap: '12px', alignItems: 'center', background: isDark ? 'rgba(255,255,255,0.03)' : 'rgba(0,0,0,0.03)', padding: '12px', borderRadius: '16px', border: `1px solid ${isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.06)'}` }}>
+                cart.map((item, idx) => (
+                  <div key={`${item.product.id}-${item.isPaid ? 'paid' : 'unpaid'}-${idx}`} style={{ display: 'flex', gap: '12px', alignItems: 'center', background: item.isPaid ? 'rgba(88,28,135,0.16)' : (isDark ? 'rgba(255,255,255,0.03)' : 'rgba(0,0,0,0.03)'), padding: '12px', borderRadius: '16px', border: item.isPaid ? '1px solid rgba(147,51,234,0.45)' : `1px solid ${isDark ? 'rgba(255,255,255,0.06)' : 'rgba(0,0,0,0.06)'}`, opacity: item.isPaid ? 0.85 : 1 }}>
                     <img src={item.selectedColorImage || item.product.image} alt={item.product.title} style={{ width: '60px', height: '60px', objectFit: 'cover', borderRadius: '12px', border: '1px solid rgba(88,28,135,0.3)' }} />
                     <div style={{ flex: 1 }}>
-                      <h4 style={{ margin: '0 0 4px 0', fontSize: '0.88rem', fontWeight: '800' }}>{item.product.title}</h4>
-                      <div style={{ fontSize: '0.85rem', color: '#581c87', fontWeight: '900' }}>{settings.currencySymbol}{item.product.price.toLocaleString()}</div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '6px' }}>
-                        <button onClick={() => updateQuantity(item.product.id, -1)} style={{ width: '24px', height: '24px', borderRadius: '50%', background: 'rgba(255,255,255,0.1)', color: isDark ? '#fff' : '#000', border: 'none', cursor: 'pointer', fontWeight: 'bold' }}>-</button>
-                        <span style={{ fontSize: '0.82rem', fontWeight: '800' }}>{item.quantity}</span>
-                        <button onClick={() => updateQuantity(item.product.id, 1)} style={{ width: '24px', height: '24px', borderRadius: '50%', background: 'rgba(255,255,255,0.1)', color: isDark ? '#fff' : '#000', border: 'none', cursor: 'pointer', fontWeight: 'bold' }}>+</button>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', marginBottom: '4px' }}>
+                        <h4 style={{ margin: 0, fontSize: '0.88rem', fontWeight: '800' }}>{item.product.title}</h4>
+                        {item.isPaid && (
+                          <span style={{ fontSize: '0.62rem', fontWeight: '900', background: '#581c87', color: '#fff', padding: '2px 7px', borderRadius: '6px' }}>✓ PAID</span>
+                        )}
                       </div>
+                      <div style={{ fontSize: '0.85rem', color: '#9333ea', fontWeight: '900' }}>{settings.currencySymbol}{item.product.price.toLocaleString()}</div>
+                      {!item.isPaid ? (
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '6px' }}>
+                          <button onClick={() => updateQuantity(item.product.id, -1, false)} style={{ width: '24px', height: '24px', borderRadius: '50%', background: 'rgba(255,255,255,0.1)', color: isDark ? '#fff' : '#000', border: 'none', cursor: 'pointer', fontWeight: 'bold' }}>-</button>
+                          <span style={{ fontSize: '0.82rem', fontWeight: '800' }}>{item.quantity}</span>
+                          <button onClick={() => updateQuantity(item.product.id, 1, false)} style={{ width: '24px', height: '24px', borderRadius: '50%', background: 'rgba(255,255,255,0.1)', color: isDark ? '#fff' : '#000', border: 'none', cursor: 'pointer', fontWeight: 'bold' }}>+</button>
+                        </div>
+                      ) : (
+                        <div style={{ fontSize: '0.72rem', color: '#94a3b8', marginTop: '4px' }}>Qty: {item.quantity} • Payment sent</div>
+                      )}
                     </div>
                     <div style={{ textAlign: 'right' }}>
                       <div style={{ fontSize: '0.9rem', fontWeight: '900' }}>{settings.currencySymbol}{(item.product.price * item.quantity).toLocaleString()}</div>
-                      <button onClick={() => removeFromCart(item.product.id)} style={{ background: 'none', border: 'none', color: '#6b21a8', cursor: 'pointer', fontSize: '0.75rem', marginTop: '8px', fontWeight: 'bold' }}>Delete</button>
+                      <button onClick={() => removeFromCart(item.product.id, Boolean(item.isPaid))} style={{ background: 'none', border: 'none', color: '#9333ea', cursor: 'pointer', fontSize: '0.75rem', marginTop: '8px', fontWeight: 'bold' }}>Delete</button>
                     </div>
                   </div>
                 ))
@@ -2164,22 +2265,22 @@ const handleSendMessage = async () => {
             </div>
 
             <div style={{ padding: '20px', borderTop: `1px solid ${isDark ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.08)'}`, background: isDark ? 'rgba(0,0,0,0.3)' : '#f8fafc' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px', fontSize: '0.9rem' }}><span style={{ color: isDark ? '#94a3b8' : '#64748b' }}>Items Subtotal:</span><span style={{ fontWeight: '800' }}>{settings.currencySymbol}{cartSubtotal.toLocaleString()}</span></div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '8px', fontSize: '0.9rem' }}><span style={{ color: isDark ? '#94a3b8' : '#64748b' }}>Selected Items Subtotal:</span><span style={{ fontWeight: '800' }}>{settings.currencySymbol}{cartSubtotal.toLocaleString()}</span></div>
               <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '16px', fontSize: '0.9rem' }}><span style={{ color: isDark ? '#94a3b8' : '#64748b' }}>Delivery Fee:</span><span style={{ fontWeight: '800' }}>{settings.deliveryFee > 0 ? `${settings.currencySymbol}${settings.deliveryFee.toLocaleString()}` : 'Talk to Seller'}</span></div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '16px', fontSize: '1.2rem', fontWeight: '900' }}><span>Grand Total:</span><span style={{ color: '#581c87' }}>{settings.currencySymbol}{grandTotal.toLocaleString()}</span></div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: '16px', fontSize: '1.2rem', fontWeight: '900' }}><span>Grand Total:</span><span style={{ color: '#9333ea' }}>{settings.currencySymbol}{grandTotal.toLocaleString()}</span></div>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                 <button 
                   type="button"
                   onClick={() => {
-                    if (cart.length === 0) return;
+                    if (unpaidCart.length === 0) return;
                     setIsCheckoutModalOpen(true); // Triggers the bank popup
                   }}
-                  style={{ background: '#581c87', color: '#fff', padding: '14px', borderRadius: '30px', border: 'none', textAlign: 'center', fontWeight: '900', fontSize: '0.92rem', boxShadow: '0 4px 20px rgba(88,28,135,0.4)', cursor: 'pointer', pointerEvents: cart.length === 0 ? 'none' : 'auto', opacity: cart.length === 0 ? 0.5 : 1 }}
+                  style={{ background: '#581c87', color: '#fff', padding: '14px', borderRadius: '30px', border: 'none', textAlign: 'center', fontWeight: '900', fontSize: '0.92rem', boxShadow: '0 4px 20px rgba(88,28,135,0.4)', cursor: 'pointer', pointerEvents: unpaidCart.length === 0 ? 'none' : 'auto', opacity: unpaidCart.length === 0 ? 0.5 : 1 }}
                 >
                   SEND ORDERS NOW
                 </button>
-                <a href={generateWhatsAppLink(settings.backupPhone)} target="_blank" rel="noreferrer" style={{ background: 'rgba(255,255,255,0.06)', color: isDark ? '#fff' : '#000', border: `1px solid ${isDark ? 'rgba(255,255,255,0.2)' : 'rgba(0,0,0,0.2)'}`, padding: '10px', borderRadius: '30px', textDecoration: 'none', textAlign: 'center', fontWeight: '800', fontSize: '0.8rem', pointerEvents: cart.length === 0 ? 'none' : 'auto', opacity: cart.length === 0 ? 0.5 : 1 }}>📞 Backup Line ({settings.backupPhone}) →</a>
+                <a href={generateWhatsAppLink(settings.backupPhone)} target="_blank" rel="noreferrer" style={{ background: 'rgba(255,255,255,0.06)', color: isDark ? '#fff' : '#000', border: `1px solid ${isDark ? 'rgba(255,255,255,0.2)' : 'rgba(0,0,0,0.2)'}`, padding: '10px', borderRadius: '30px', textDecoration: 'none', textAlign: 'center', fontWeight: '800', fontSize: '0.8rem', pointerEvents: unpaidCart.length === 0 ? 'none' : 'auto', opacity: unpaidCart.length === 0 ? 0.5 : 1 }}>📞 Backup Line ({settings.backupPhone}) →</a>
               </div>
             </div>
           </div>
@@ -2258,28 +2359,42 @@ const handleSendMessage = async () => {
 
             <button 
               onClick={async () => {
-                // Step 2: Save order to Supabase database
+                const paidTimestamp = new Date().toISOString();
+                const itemsToPay = unpaidCart;
+                if (itemsToPay.length === 0) return;
+
+                // Open WhatsApp link to send the order evidence
+                window.open(generateWhatsAppLink(settings.primaryPhone), '_blank');
+
+                // Mark paid items with a PAID tag & timestamp so admins can differentiate them from newly selected items
+                const updatedCart = cart.map(item =>
+                  !item.isPaid ? { ...item, isPaid: true, paidAt: paidTimestamp } : item
+                );
+                setCart(updatedCart);
+                localStorage.setItem('shop4everything_cart', JSON.stringify(updatedCart));
+
+                if (currentUser?.email) {
+                  supabase.from('store_users')
+                    .update({ current_cart: updatedCart })
+                    .eq('email', currentUser.email)
+                    .then(() => {
+                      setRegisteredUsers(prev =>
+                        prev.map(u => u.email === currentUser.email ? { ...u, current_cart: updatedCart } : u)
+                      );
+                    });
+                }
+
+                // Save order to Supabase database in background
                 const orderPayload = {
-                  user_email: currentUser?.email || 'guest@shop4everything.com',
-                  items: cart.map(i => ({
-                    title: i.product.title,
-                    price: i.product.price,
-                    quantity: i.quantity,
-                    colorIndex: i.selectedColorIndex || 1,
-                    image: i.selectedColorImage || i.product.image
-                  })),
-                  subtotal: cartSubtotal,
-                  delivery_fee: settings.deliveryFee,
-                  grand_total: grandTotal,
+                  customer_name: currentUser?.email || 'Guest',
+                  email: currentUser?.email || 'guest@shop4everything.com',
+                  service: itemsToPay.map(i => `${i.product.title} x${i.quantity}`).join(', '),
+                  price: grandTotal,
                   status: 'Pending'
                 };
+                supabase.from('orders').insert([orderPayload]).then();
 
-                await supabase.from('orders').insert([orderPayload]);
-
-                // Step 3: Open WhatsApp link to send the order evidence
-                window.open(generateWhatsAppLink(settings.primaryPhone), '_blank');
-                
-                // Step 4: Close the modals
+                // Close the modals
                 setIsCheckoutModalOpen(false);
                 setIsCartOpen(false);
               }}
@@ -2304,9 +2419,24 @@ const handleSendMessage = async () => {
 
             {/* Mode Switch Tabs */}
             <div style={{ display: 'flex', gap: '10px', marginBottom: '20px', background: 'rgba(255,255,255,0.05)', padding: '4px', borderRadius: '12px' }}>
-              <button type="button" onClick={() => setAuthMode('login')} style={{ flex: 1, padding: '8px', borderRadius: '8px', border: 'none', background: authMode === 'login' ? '#581c87' : 'transparent', color: '#fff', fontWeight: 'bold', fontSize: '0.8rem', cursor: 'pointer' }}>Login</button>
-              <button type="button" onClick={() => setAuthMode('register')} style={{ flex: 1, padding: '8px', borderRadius: '8px', border: 'none', background: authMode === 'register' ? '#581c87' : 'transparent', color: '#fff', fontWeight: 'bold', fontSize: '0.8rem', cursor: 'pointer' }}>Register</button>
+              <button type="button" onClick={() => { setAuthMode('login'); setAuthFeedback(null); }} style={{ flex: 1, padding: '8px', borderRadius: '8px', border: 'none', background: authMode === 'login' ? '#581c87' : 'transparent', color: '#fff', fontWeight: 'bold', fontSize: '0.8rem', cursor: 'pointer' }}>Login</button>
+              <button type="button" onClick={() => { setAuthMode('register'); setAuthFeedback(null); }} style={{ flex: 1, padding: '8px', borderRadius: '8px', border: 'none', background: authMode === 'register' ? '#581c87' : 'transparent', color: '#fff', fontWeight: 'bold', fontSize: '0.8rem', cursor: 'pointer' }}>Register</button>
             </div>
+
+            {authFeedback && (
+              <div style={{
+                marginBottom: '14px',
+                padding: '10px 12px',
+                borderRadius: '10px',
+                fontSize: '0.8rem',
+                fontWeight: '700',
+                background: authFeedback.type === 'error' ? 'rgba(88,28,135,0.35)' : 'rgba(107,33,168,0.25)',
+                border: `1px solid ${authFeedback.type === 'error' ? '#9333ea' : '#581c87'}`,
+                color: '#fff'
+              }}>
+                {authFeedback.message}
+              </div>
+            )}
 
             <form onSubmit={handleAuthSubmit}>
               <div style={{ marginBottom: '14px' }}>
@@ -2336,8 +2466,14 @@ const handleSendMessage = async () => {
                 )}
               </div>
 
-              <button type="submit" style={{ width: '100%', padding: '12px', background: 'linear-gradient(135deg, #581c87, #9333ea)', color: '#fff', border: 'none', borderRadius: '30px', fontWeight: '900', fontSize: '0.9rem', cursor: 'pointer' }}>
-                {authMode === 'login' ? '🚀 Secure Login' : '✨ Register & Get Welcome Email'}
+              <button
+                type="submit"
+                disabled={isAuthLoading}
+                style={{ width: '100%', padding: '12px', background: 'linear-gradient(135deg, #581c87, #9333ea)', color: '#fff', border: 'none', borderRadius: '30px', fontWeight: '900', fontSize: '0.9rem', cursor: isAuthLoading ? 'wait' : 'pointer', opacity: isAuthLoading ? 0.7 : 1 }}
+              >
+                {isAuthLoading
+                  ? (authMode === 'login' ? '⏳ Signing in...' : '⏳ Creating account...')
+                  : (authMode === 'login' ? '🚀 Secure Login' : '✨ Register & Get Welcome Email')}
               </button>
             </form>
           </div>
@@ -2514,66 +2650,6 @@ const handleSendMessage = async () => {
                 </div>
               ))}
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* ===== CHECKOUT BANK DETAILS MODAL ===== */}
-      {isCheckoutModalOpen && (
-        <div style={{ position: 'fixed', inset: 0, zIndex: 140, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '20px', background: 'rgba(0,0,0,0.85)', backdropFilter: 'blur(12px)' }}>
-          <div className="glass-card" style={{ maxWidth: '420px', width: '100%', padding: '24px', background: isDark ? '#0d0814' : '#ffffff' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-              <h3 style={{ margin: 0, fontSize: '1.2rem', fontWeight: '900', color: '#9333ea' }}>🏦 Secure Payment</h3>
-              <button onClick={() => setIsCheckoutModalOpen(false)} style={{ background: 'none', border: 'none', color: isDark ? '#fff' : '#000', fontSize: '1.2rem', cursor: 'pointer' }}>✕</button>
-            </div>
-            
-            <p style={{ fontSize: '0.85rem', color: '#94a3b8', marginBottom: '16px' }}>
-              To complete your order of <strong style={{ color: '#581c87', fontSize: '1rem' }}>{settings.currencySymbol}{grandTotal.toLocaleString()}</strong>, please transfer the exact amount to any of our official accounts below:
-            </p>
-
-            <div style={{ background: 'rgba(255,255,255,0.05)', padding: '16px', borderRadius: '12px', marginBottom: '12px', border: '1px solid rgba(107,33,168,0.3)' }}>
-              <div style={{ fontSize: '0.75rem', color: '#581c87', fontWeight: '900', marginBottom: '4px', textTransform: 'uppercase' }}>Option 1: OPay</div>
-              <div style={{ fontWeight: '900', fontSize: '1.1rem', letterSpacing: '1px' }}>6110935365</div>
-              <div style={{ fontSize: '0.85rem', color: '#cbd5e1' }}>DARLINGTINA Chiamaka JUDE</div>
-            </div>
-
-            <div style={{ background: 'rgba(255,255,255,0.05)', padding: '16px', borderRadius: '12px', marginBottom: '24px', border: '1px solid rgba(107,33,168,0.3)' }}>
-              <div style={{ fontSize: '0.75rem', color: '#581c87', fontWeight: '900', marginBottom: '4px', textTransform: 'uppercase' }}>Option 2: Guaranty Trust Bank (GTB)</div>
-              <div style={{ fontWeight: '900', fontSize: '1.1rem', letterSpacing: '1px' }}>0939827195</div>
-              <div style={{ fontSize: '0.85rem', color: '#cbd5e1' }}>Darlingtina Chiamaka Jude</div>
-            </div>
-
-            <button 
-              onClick={async () => {
-                // Save order to Supabase database
-                const orderPayload = {
-                  user_email: currentUser?.email || 'guest@shop4everything.com',
-                  items: cart.map(i => ({
-                    title: i.product.title,
-                    price: i.product.price,
-                    quantity: i.quantity,
-                    colorIndex: i.selectedColorIndex || 1,
-                    image: i.selectedColorImage || i.product.image
-                  })),
-                  subtotal: cartSubtotal,
-                  delivery_fee: settings.deliveryFee,
-                  grand_total: grandTotal,
-                  status: 'Pending'
-                };
-
-                await supabase.from('orders').insert([orderPayload]);
-
-                // Open WhatsApp link to send the order evidence
-                window.open(generateWhatsAppLink(settings.primaryPhone), '_blank');
-                
-                // Close the modals
-                setIsCheckoutModalOpen(false);
-                setIsCartOpen(false);
-              }}
-              style={{ width: '100%', padding: '14px', borderRadius: '30px', background: 'linear-gradient(135deg, #581c87, #3b0764)', color: '#fff', fontWeight: '900', border: 'none', cursor: 'pointer', boxShadow: '0 4px 15px rgba(88,28,135,0.3)' }}
-            >
-              ✓ I HAVE MADE PAYMENT
-            </button>
           </div>
         </div>
       )}
