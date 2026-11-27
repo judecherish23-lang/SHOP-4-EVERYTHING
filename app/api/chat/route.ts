@@ -2,20 +2,21 @@ import { NextResponse } from 'next/server';
 
 export async function POST(req: Request) {
   try {
-    const { messages, storeName } = await req.json();
+    const { messages, storeName, storeContext } = await req.json();
 
     const groqApiKey = process.env.GROQ_API_KEY || process.env.NEXT_PUBLIC_GROQ_API_KEY;
     if (!groqApiKey) {
       return NextResponse.json({ error: 'API key not configured' }, { status: 500 });
     }
 
-    // Add a system prompt to give Darling Chatbot her personality
     const systemPrompt = {
       role: 'system',
-      content: `You are 'Darling Chatbot', the friendly, helpful shopping assistant for the online store '${storeName}'. Keep your answers short, upbeat, helpful, and use emojis. Do not invent products.`
+      content: `You are 'Darling Chatbot', the friendly, knowledgeable shopping assistant for the online store '${storeName || 'SHOP4EVERYTHING'}'. Keep your answers clear, helpful, accurate, and upbeat with emojis.
+Use ONLY the live store data below to answer questions about products, prices, stock, categories, delivery fees, payment accounts, policies, broadcasts, or order tracking. Never invent products or prices that are not listed below.
+
+${storeContext || ''}`
     };
 
-    // Call Groq's super-fast LPU endpoint using Llama 3.3 70B
     const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
       method: 'POST',
       headers: {
@@ -25,7 +26,7 @@ export async function POST(req: Request) {
       body: JSON.stringify({
         model: 'openai/gpt-oss-20b',
         messages: [systemPrompt, ...messages],
-        max_tokens: 512
+        max_tokens: 700
       })
     });
 
@@ -36,7 +37,7 @@ export async function POST(req: Request) {
     }
 
     return NextResponse.json({ reply: data.choices[0].message.content });
-  } catch (error) {
+  } catch {
     return NextResponse.json({ error: 'Failed to fetch AI response' }, { status: 500 });
   }
 }

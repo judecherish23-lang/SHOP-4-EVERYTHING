@@ -74,6 +74,86 @@ const uploadBase64ToStorage = async (base64: string, fileName: string): Promise<
   }
 };
 
+interface BulkPhotoItem {
+  id: string;
+  filename: string;
+  dataUrl: string;
+  selected: boolean;
+  groupId: string;
+  colorLabel: string;
+  shapeHash: number[];
+  title: string;
+  category: string;
+  price: string;
+  originalPrice: string;
+  description: string;
+  caption: string;
+}
+
+// Compute grayscale 8x8 shape fingerprint (ignores color!) + dominant color name for color-variant grouping
+const analyzeImageForGrouping = (dataUrl: string): Promise<{ shapeHash: number[]; colorLabel: string }> => {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.src = dataUrl;
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 8;
+      canvas.height = 8;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve({ shapeHash: new Array(64).fill(0), colorLabel: 'Variant' });
+        return;
+      }
+      ctx.drawImage(img, 0, 0, 8, 8);
+      const data = ctx.getImageData(0, 0, 8, 8).data;
+      const grays: number[] = [];
+      let rSum = 0, gSum = 0, bSum = 0, count = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        const r = data[i], g = data[i + 1], b = data[i + 2];
+        grays.push(0.299 * r + 0.587 * g + 0.114 * b);
+        const px = i / 4;
+        const x = px % 8, y = Math.floor(px / 8);
+        if (x >= 2 && x <= 5 && y >= 2 && y <= 5) {
+          rSum += r; gSum += g; bSum += b; count++;
+        }
+      }
+      const mean = grays.reduce((a, b) => a + b, 0) / grays.length || 1;
+      const std = Math.sqrt(grays.reduce((a, b) => a + (b - mean) ** 2, 0) / grays.length) || 1;
+      const shapeHash = grays.map(v => (v - mean) / std);
+
+      const rAvg = rSum / (count || 1), gAvg = gSum / (count || 1), bAvg = bSum / (count || 1);
+      let colorLabel = 'Classic';
+      if (rAvg < 55 && gAvg < 55 && bAvg < 55) colorLabel = 'Black';
+      else if (rAvg > 205 && gAvg > 205 && bAvg > 205) colorLabel = 'White';
+      else if (Math.abs(rAvg - gAvg) < 20 && Math.abs(gAvg - bAvg) < 20) colorLabel = 'Gray';
+      else if (rAvg > gAvg + 35 && bAvg > gAvg + 25) colorLabel = 'Purple';
+      else if (rAvg > gAvg + 40 && rAvg > bAvg + 40) colorLabel = 'Red';
+      else if (bAvg > rAvg + 35 && bAvg > gAvg + 20) colorLabel = 'Blue';
+      else if (gAvg > rAvg + 25 && gAvg > bAvg + 25) colorLabel = 'Green';
+      else if (rAvg > 170 && gAvg > 130 && bAvg < 100) colorLabel = 'Gold/Brown';
+
+      resolve({ shapeHash, colorLabel });
+    };
+    img.onerror = () => resolve({ shapeHash: new Array(64).fill(0), colorLabel: 'Variant' });
+  });
+};
+
+const shapeDistance = (a: number[], b: number[]): number => {
+  if (!a.length || a.length !== b.length) return 999;
+  let sum = 0;
+  for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
+  return sum / a.length;
+};
+
+const extractPriceFromText = (text: string): string => {
+  if (!text) return '';
+  const kMatch = text.match(/(?:₦|NGN|N)?\s*(\d+(?:\.\d+)?)\s*k\b/i);
+  if (kMatch) return String(Math.round(parseFloat(kMatch[1]) * 1000));
+  const numMatch = text.match(/(?:₦|NGN)\s*([\d,]{3,})/i) || text.match(/\b(\d{1,3}(?:,\d{3})+)\b/);
+  if (numMatch) return numMatch[1].replace(/,/g, '');
+  return '';
+};
+
 interface Product {
   id: number;
   title: string;
@@ -280,6 +360,14 @@ const [tickerEditText, setTickerEditText] = useState('');
 
   // Modals for Upload / Edit & Multi-Image Color Variant Viewer
   const [isUploadOpen, setIsUploadOpen] = useState(false);
+  const [isBulkOpen, setIsBulkOpen] = useState(false);
+  const [bulkItems, setBulkItems] = useState<BulkPhotoItem[]>([]);
+  const [bulkMarkupPercent, setBulkMarkupPercent] = useState(25);
+  const [bulkGroupPrice, setBulkGroupPrice] = useState('');
+  const [bulkStatus, setBulkStatus] = useState('');
+  const [isBulkAiLoading, setIsBulkAiLoading] = useState(false);
+  const [isBulkPublishing, setIsBulkPublishing] = useState(false);
+  const [whatsappChatMap, setWhatsappChatMap] = useState<Record<string, { caption: string; price: string }>>({});
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [viewingProductImages, setViewingProductImages] = useState<string[] | null>(null);
 
@@ -343,6 +431,46 @@ useEffect(() => {
   return () => clearInterval(interval);
 }, []);
 
+const buildStoreContext = () => {
+    const productLines = products.map((p, idx) => {
+      const origText = p.originalPrice && p.originalPrice > p.price ? ` (was ${settings.currencySymbol}${p.originalPrice.toLocaleString()})` : '';
+      const variants = p.images && p.images.length > 1 ? ` [${p.images.length} color variants]` : '';
+      return `${idx + 1}. ${p.title} | Category: ${p.category} | Price: ${settings.currencySymbol}${p.price.toLocaleString()}${origText} | Status: ${p.tag}${variants} | Desc: ${p.description}`;
+    }).join('\n');
+
+    const broadcastText = activeBroadcast ? `Latest Broadcast: ${activeBroadcast.subject} — ${activeBroadcast.message}` : 'No active broadcast.';
+    const adText = billboardAds.length > 0
+      ? `Featured Billboard Ads: ${billboardAds.map(a => `${a.title || 'Promo'}${a.subtitle ? ` (${a.subtitle})` : ''}`).join('; ')}`
+      : '';
+
+    return `STORE INFO:
+- Name: ${settings.storeName}
+- Tagline: ${settings.storeTagline}
+- Currency: ${settings.currencySymbol} (Nigerian Naira)
+- Delivery Fee: ${settings.deliveryFee > 0 ? `${settings.currencySymbol}${settings.deliveryFee.toLocaleString()}` : 'Talk to Seller'}
+- Primary WhatsApp: ${settings.primaryPhone}
+- Backup Phone: ${settings.backupPhone}
+- Support Email: ${settings.supportEmail}
+- Categories: ${categories.filter(c => c !== 'All').join(', ')}
+- Order Tracking Page: /track-order (enter email used at checkout)
+
+PAYMENT ACCOUNTS:
+- Option 1 (OPay): 6110935365 — DARLINGTINA Chiamaka JUDE
+- Option 2 (GTBank): 0939827195 — Darlingtina Chiamaka Jude
+
+STORE POLICIES:
+- Payment Terms: Full payment to official bank accounts before dispatch.
+- Returns: Accepted within 3 days of delivery only if item is defective or significantly different from description, in original unused condition.
+- Dispatch: Within 24–48 hours after payment confirmation.
+
+ANNOUNCEMENTS:
+- ${broadcastText}
+${adText ? `- ${adText}` : ''}
+
+LIVE PRODUCT CATALOG (${products.length} items):
+${productLines || 'No products loaded yet.'}`;
+  };
+
 const handleSendMessage = async () => {
     if (!chatInput.trim()) return;
 
@@ -354,14 +482,15 @@ const handleSendMessage = async () => {
     setChatMessages(newMessages);
     setChatInput(''); // Clear the input box
 
+    const storeContext = buildStoreContext();
     let succeeded = false;
 
     try {
-      // Send the chat history to our secure backend route
+      // Send the chat history + full live store context to our secure backend route
       const response = await fetch('/api/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messages: newMessages, storeName: settings.storeName })
+        body: JSON.stringify({ messages: newMessages, storeName: settings.storeName, storeContext })
       });
 
       if (response.ok) {
@@ -382,7 +511,7 @@ const handleSendMessage = async () => {
       const apiKey = process.env.NEXT_PUBLIC_GROQ_API_KEY || "";
       const systemPrompt = {
         role: 'system',
-        content: `You are 'Darling Chatbot', the friendly, helpful shopping assistant for the online store '${settings.storeName}'. Keep your answers short, upbeat, helpful, and use emojis. Do not invent products.`
+        content: `You are 'Darling Chatbot', the friendly, knowledgeable shopping assistant for '${settings.storeName}'. Keep your answers clear, helpful, and upbeat with emojis. Use ONLY the live store data below:\n\n${storeContext}`
       };
 
       const fallbackResponse = await fetch('https://api.groq.com/openai/v1/chat/completions', {
@@ -394,7 +523,7 @@ const handleSendMessage = async () => {
         body: JSON.stringify({
           model: 'openai/gpt-oss-20b',
           messages: [systemPrompt, ...newMessages],
-          max_tokens: 512
+          max_tokens: 700
         })
       });
 
@@ -1000,6 +1129,276 @@ const handleSendMessage = async () => {
     }
   };
 
+  // --- SMART AI BULK & WHATSAPP UPLOADER HANDLERS ---
+  const handleWhatsAppChatUpload = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    const lines = text.split(/\r?\n/);
+    const map: Record<string, { caption: string; price: string }> = {};
+    let lastCaption = '';
+    for (const line of lines) {
+      const mediaMatch = line.match(/([A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp))/i);
+      const cleanLine = line.replace(/^\d{1,2}\/\d{1,2}\/\d{2,4},?\s+\d{1,2}:\d{2}(?:\s?[AP]M)?\s*-\s*[^:]+:\s*/i, '').trim();
+      if (mediaMatch) {
+        const fname = mediaMatch[1].toLowerCase();
+        const combined = `${lastCaption} ${cleanLine.replace(mediaMatch[1], '').replace(/\(file attached\)/i, '')}`.trim();
+        map[fname] = {
+          caption: combined,
+          price: extractPriceFromText(combined)
+        };
+        lastCaption = '';
+      } else if (cleanLine && !cleanLine.includes('<Media omitted>')) {
+        lastCaption = cleanLine;
+      }
+    }
+    setWhatsappChatMap(map);
+    setBulkItems(prev => prev.map(item => {
+      const hit = map[item.filename.toLowerCase()];
+      if (!hit) return item;
+      const calcOrig = hit.price ? String(Math.ceil((Number(hit.price) * (1 + bulkMarkupPercent / 100)) / 500) * 500) : item.originalPrice;
+      return {
+        ...item,
+        caption: hit.caption || item.caption,
+        title: hit.caption ? hit.caption.slice(0, 48) : item.title,
+        price: hit.price || item.price,
+        originalPrice: calcOrig
+      };
+    }));
+    setBulkStatus(`✅ Loaded WhatsApp chat (${Object.keys(map).length} media captions matched).`);
+  };
+
+  const handleBulkFilesSelect = async (e: ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    setBulkStatus(`⏳ Processing ${files.length} images...`);
+    const created: BulkPhotoItem[] = [];
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      try {
+        const dataUrl = await compressImageFile(file, compressionQuality);
+        const { shapeHash, colorLabel } = await analyzeImageForGrouping(dataUrl);
+        const waHit = whatsappChatMap[file.name.toLowerCase()];
+        const rawName = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
+        const priceVal = waHit?.price || extractPriceFromText(rawName);
+        const origVal = priceVal ? String(Math.ceil((Number(priceVal) * (1 + bulkMarkupPercent / 100)) / 500) * 500) : '';
+        created.push({
+          id: `bulk-${Date.now()}-${i}`,
+          filename: file.name,
+          dataUrl,
+          selected: true,
+          groupId: `grp-${Date.now()}-${i}`,
+          colorLabel,
+          shapeHash,
+          title: waHit?.caption ? waHit.caption.slice(0, 48) : rawName,
+          category: 'Fashion & Clothings',
+          price: priceVal,
+          originalPrice: origVal,
+          description: 'Premium quality item.',
+          caption: waHit?.caption || ''
+        });
+      } catch {}
+    }
+    setBulkItems(prev => [...prev, ...created]);
+    setBulkStatus(`✅ Loaded ${created.length} photos. Mark items or click "AI Sort & Group Similar".`);
+  };
+
+  const handleAutoGroupSimilarByColor = () => {
+    if (bulkItems.length === 0) return;
+    const clusters: BulkPhotoItem[][] = [];
+    for (const item of bulkItems) {
+      let placed = false;
+      for (const cluster of clusters) {
+        if (shapeDistance(item.shapeHash, cluster[0].shapeHash) < 0.65) {
+          cluster.push(item);
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) clusters.push([item]);
+    }
+    const updated: BulkPhotoItem[] = [];
+    clusters.forEach((cluster, cIdx) => {
+      const gid = `ai-group-${cIdx + 1}`;
+      const sharedPrice = cluster.find(c => c.price)?.price || '';
+      const sharedOrig = cluster.find(c => c.originalPrice)?.originalPrice || '';
+      const sharedTitle = cluster[0].title;
+      cluster.forEach(item => {
+        updated.push({
+          ...item,
+          groupId: gid,
+          title: sharedTitle,
+          price: item.price || sharedPrice,
+          originalPrice: item.originalPrice || sharedOrig
+        });
+      });
+    });
+    setBulkItems(updated);
+    setBulkStatus(`🧠 AI grouped ${updated.length} photos into ${clusters.length} product groups by shape & color variants!`);
+  };
+
+  const handleGroupMarkedTogether = () => {
+    const marked = bulkItems.filter(i => i.selected);
+    if (marked.length < 2) {
+      alert('Mark at least 2 photos to group them as color variants of the same item.');
+      return;
+    }
+    const newGid = `manual-grp-${Date.now()}`;
+    const baseTitle = marked[0].title;
+    const basePrice = marked.find(m => m.price)?.price || '';
+    const baseOrig = marked.find(m => m.originalPrice)?.originalPrice || '';
+    setBulkItems(prev =>
+      prev.map(i =>
+        i.selected
+          ? { ...i, groupId: newGid, title: baseTitle, price: i.price || basePrice, originalPrice: i.originalPrice || baseOrig }
+          : i
+      )
+    );
+    setBulkStatus(`🎨 Grouped ${marked.length} marked photos as color variants!`);
+  };
+
+  const handleSeparateMarked = () => {
+    setBulkItems(prev =>
+      prev.map((i, idx) => (i.selected ? { ...i, groupId: `sep-${Date.now()}-${idx}` } : i))
+    );
+    setBulkStatus('✂️ Separated marked photos into individual items.');
+  };
+
+  const handleApplyGroupPriceToMarked = () => {
+    const clean = bulkGroupPrice.replace(/[^\d.]/g, '');
+    if (!clean || Number(clean) <= 0) {
+      alert('Enter a valid Naira price first.');
+      return;
+    }
+    const priceNum = Number(clean);
+    const fakeOrig = String(Math.ceil((priceNum * (1 + bulkMarkupPercent / 100)) / 500) * 500);
+    setBulkItems(prev =>
+      prev.map(i => (i.selected ? { ...i, price: String(priceNum), originalPrice: fakeOrig } : i))
+    );
+    setBulkStatus(`💰 Applied ₦${priceNum.toLocaleString()} (with cancelled ₦${Number(fakeOrig).toLocaleString()}) to all marked items!`);
+  };
+
+  const handleSmartAiFixMarked = async () => {
+    const marked = bulkItems.filter(i => i.selected);
+    if (marked.length === 0) {
+      alert('Please mark at least one item first.');
+      return;
+    }
+    setIsBulkAiLoading(true);
+    setBulkStatus('🤖 Smart AI is fixing titles, categories, and Naira prices...');
+    try {
+      const groupedMap: Record<string, BulkPhotoItem[]> = {};
+      marked.forEach(item => {
+        if (!groupedMap[item.groupId]) groupedMap[item.groupId] = [];
+        groupedMap[item.groupId].push(item);
+      });
+      const groupsPayload = Object.entries(groupedMap).map(([groupId, items]) => ({
+        groupId,
+        title: items[0].title,
+        caption: items.map(i => i.caption).filter(Boolean).join(' '),
+        imageCount: items.length,
+        price: Number(items.find(i => Number(i.price) > 0)?.price || 0),
+        category: items[0].category
+      }));
+
+      const res = await fetch('/api/ai-catalog', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ groups: groupsPayload, markupPercent: bulkMarkupPercent })
+      });
+      const data = await res.json();
+      if (res.ok && Array.isArray(data.items)) {
+        const aiByGroup: Record<string, any> = {};
+        data.items.forEach((aiItem: any) => {
+          aiByGroup[aiItem.groupId] = aiItem;
+        });
+        setBulkItems(prev =>
+          prev.map(item => {
+            const fixed = aiByGroup[item.groupId];
+            if (!item.selected || !fixed) return item;
+            return {
+              ...item,
+              title: fixed.title || item.title,
+              category: fixed.category || item.category,
+              price: String(fixed.price || item.price),
+              originalPrice: String(fixed.originalPrice || item.originalPrice),
+              description: fixed.description || item.description
+            };
+          })
+        );
+        setBulkStatus(`✨ Smart AI fixed ${data.items.length} marked product groups with cancelled higher prices!`);
+      } else {
+        setBulkStatus('⚠️ AI fix returned an error; you can still edit prices manually.');
+      }
+    } catch {
+      setBulkStatus('⚠️ Network issue contacting AI; applied local formatting.');
+    } finally {
+      setIsBulkAiLoading(false);
+    }
+  };
+
+  const handlePublishBulkItems = async () => {
+    const marked = bulkItems.filter(i => i.selected);
+    if (marked.length === 0) {
+      alert('Mark at least one item to upload.');
+      return;
+    }
+    const groupedMap: Record<string, BulkPhotoItem[]> = {};
+    marked.forEach(item => {
+      if (!groupedMap[item.groupId]) groupedMap[item.groupId] = [];
+      groupedMap[item.groupId].push(item);
+    });
+
+    const groups = Object.values(groupedMap);
+    const missingPrice = groups.find(g => !Number(g[0].price) || Number(g[0].price) <= 0);
+    if (missingPrice) {
+      alert(`Please set a Naira price for "${missingPrice[0].title}" (or click Smart AI Fix Prices).`);
+      return;
+    }
+
+    setIsBulkPublishing(true);
+    setBulkStatus(`🚀 Uploading ${groups.length} grouped products to store...`);
+    try {
+      const rowsToInsert: any[] = [];
+      for (let gIdx = 0; gIdx < groups.length; gIdx++) {
+        const grp = groups[gIdx];
+        const uploadedUrls: string[] = [];
+        for (let i = 0; i < grp.length; i++) {
+          const url = await uploadBase64ToStorage(grp[i].dataUrl, `bulk-${Date.now()}-${gIdx}-${i}`);
+          uploadedUrls.push(url);
+        }
+        const realPrice = Number(grp[0].price);
+        const origPrice = Number(grp[0].originalPrice) > realPrice ? Number(grp[0].originalPrice) : null;
+        rowsToInsert.push({
+          title: grp[0].title.trim() || 'New Arrival',
+          category: grp[0].category || 'Fashion & Clothings',
+          price: realPrice,
+          originalPrice: origPrice,
+          image: uploadedUrls[0],
+          images: uploadedUrls,
+          tag: '🟢 In Stock',
+          description: grp[0].description || 'High quality item.',
+          addedBy: currentUser?.email || null
+        });
+      }
+
+      const { data, error } = await supabase.from('products').insert(rowsToInsert).select();
+      if (error) {
+        alert('Bulk upload error: ' + error.message);
+        return;
+      }
+      if (data) {
+        setProducts(prev => [...(data as Product[]), ...prev]);
+      }
+      setBulkItems(prev => prev.filter(i => !i.selected));
+      setBulkStatus('');
+      setIsBulkOpen(false);
+      alert(`🎉 Successfully uploaded ${rowsToInsert.length} products (with color variants & cancelled higher prices)!`);
+    } finally {
+      setIsBulkPublishing(false);
+    }
+  };
+
   // --- CART ---
   const addToCart = (product: Product, customImage?: string, colorIndex?: number) => {
     const targetImage = customImage || product.image;
@@ -1459,7 +1858,12 @@ const handleSendMessage = async () => {
                 </button>
               )}
               {canUserUpload && (
-                <button onClick={() => setIsUploadOpen(true)} style={{ background: 'linear-gradient(135deg, #9333ea, #6b21a8)', color: '#000', border: 'none', padding: '8px 14px', borderRadius: '30px', fontWeight: '900', fontSize: '0.78rem', cursor: 'pointer' }}>➕ Upload Item</button>
+                <>
+                  <button onClick={() => setIsUploadOpen(true)} style={{ background: 'linear-gradient(135deg, #9333ea, #6b21a8)', color: '#000', border: 'none', padding: '8px 14px', borderRadius: '30px', fontWeight: '900', fontSize: '0.78rem', cursor: 'pointer' }}>➕ Upload Item</button>
+                  {isUserAdmin && (
+                    <button onClick={() => setIsBulkOpen(true)} style={{ background: 'rgba(88,28,135,0.35)', color: '#fff', border: '1px solid #9333ea', padding: '8px 14px', borderRadius: '30px', fontWeight: '900', fontSize: '0.78rem', cursor: 'pointer' }}>⚡ AI Bulk / WhatsApp</button>
+                  )}
+                </>
               )}
 
               <div style={{ fontSize: '0.7rem', fontWeight: '700', color: '#9333ea', background: 'rgba(107,33,168,0.1)', padding: '4px 10px', borderRadius: '20px', display: 'flex', alignItems: 'center', gap: '4px', whiteSpace: 'nowrap' }}>
@@ -1977,7 +2381,12 @@ const handleSendMessage = async () => {
                 <div>
                   <div style={{ fontSize: '0.8rem', fontWeight: '900', color: '#581c87', marginBottom: '8px' }}>Shop Management</div>
                   {canUserUpload ? (
-                    <button onClick={() => { setIsDashboardOpen(false); setIsUploadOpen(true); }} style={{ width: '100%', padding: '10px', borderRadius: '12px', background: 'linear-gradient(135deg, #9333ea, #6b21a8)', color: '#000', fontWeight: '900', border: 'none', cursor: 'pointer' }}>➕ Upload New Item</button>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                      <button onClick={() => { setIsDashboardOpen(false); setIsUploadOpen(true); }} style={{ width: '100%', padding: '10px', borderRadius: '12px', background: 'linear-gradient(135deg, #9333ea, #6b21a8)', color: '#000', fontWeight: '900', border: 'none', cursor: 'pointer' }}>➕ Upload New Item</button>
+                      {isUserAdmin && (
+                        <button onClick={() => { setIsDashboardOpen(false); setIsBulkOpen(true); }} style={{ width: '100%', padding: '10px', borderRadius: '12px', background: '#3b0764', color: '#fff', fontWeight: '900', border: '1px solid #9333ea', cursor: 'pointer' }}>⚡ Smart AI Bulk & WhatsApp Upload</button>
+                      )}
+                    </div>
                   ) : (
                     <p style={{ fontSize: '0.85rem', color: '#94a3b8' }}>You need seller/admin permission to upload items.</p>
                   )}
@@ -2958,6 +3367,176 @@ const handleSendMessage = async () => {
                 })}
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* ===== SMART AI BULK & WHATSAPP UPLOADER MODAL (ADMIN ONLY) ===== */}
+      {isBulkOpen && isUserAdmin && (
+        <div style={{ position: 'fixed', inset: 0, zIndex: 1260, background: 'rgba(0,0,0,0.88)', backdropFilter: 'blur(10px)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '14px' }}>
+          <div className="glass-card" style={{ width: '100%', maxWidth: '860px', maxHeight: '92vh', overflowY: 'auto', padding: '22px', background: '#0d0814', border: '1px solid #9333ea' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
+              <div>
+                <h3 style={{ margin: 0, fontSize: '1.15rem', fontWeight: '900', color: '#9333ea' }}>⚡ Smart AI Bulk & WhatsApp Uploader</h3>
+                <p style={{ margin: '4px 0 0 0', fontSize: '0.76rem', color: '#94a3b8' }}>Load WhatsApp photos (+ optional _chat.txt export), mark items, auto-group similar colors, and let AI fix group Naira prices + cancelled higher prices.</p>
+              </div>
+              <button type="button" onClick={() => setIsBulkOpen(false)} style={{ background: 'none', border: 'none', color: '#fff', fontSize: '1.3rem', cursor: 'pointer' }}>✕</button>
+            </div>
+
+            {/* Step 1: Load WhatsApp Media & Chat */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '10px', marginBottom: '14px', padding: '12px', borderRadius: '12px', background: 'rgba(88,28,135,0.16)', border: '1px solid rgba(147,51,234,0.35)' }}>
+              <div>
+                <label style={{ fontSize: '0.74rem', fontWeight: '800', color: '#fff', display: 'block', marginBottom: '6px' }}>1. Select Product Photos (WhatsApp / Gallery)</label>
+                <input type="file" accept="image/*" multiple onChange={handleBulkFilesSelect} style={{ width: '100%', fontSize: '0.75rem', color: '#cbd5e1' }} />
+              </div>
+              <div>
+                <label style={{ fontSize: '0.74rem', fontWeight: '800', color: '#fff', display: 'block', marginBottom: '6px' }}>2. Optional: WhatsApp _chat.txt Export</label>
+                <input type="file" accept=".txt" onChange={handleWhatsAppChatUpload} style={{ width: '100%', fontSize: '0.75rem', color: '#cbd5e1' }} />
+              </div>
+            </div>
+
+            {/* Toolbar: Mark, AI Group by Color, Group Price, Smart AI Fix */}
+            {bulkItems.length > 0 && (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center', marginBottom: '14px', padding: '10px', borderRadius: '12px', background: 'rgba(0,0,0,0.45)', border: '1px solid rgba(255,255,255,0.08)' }}>
+                <button type="button" onClick={() => setBulkItems(prev => prev.map(i => ({ ...i, selected: !prev.every(p => p.selected) })))} style={{ padding: '6px 10px', borderRadius: '8px', background: '#1e1030', color: '#fff', border: '1px solid #581c87', fontSize: '0.72rem', fontWeight: '800', cursor: 'pointer' }}>
+                  ☑️ {bulkItems.every(i => i.selected) ? 'Unmark All' : 'Mark All'}
+                </button>
+                <button type="button" onClick={handleAutoGroupSimilarByColor} style={{ padding: '6px 10px', borderRadius: '8px', background: '#581c87', color: '#fff', border: 'none', fontSize: '0.72rem', fontWeight: '800', cursor: 'pointer' }}>
+                  🧠 AI Sort & Group Similar (Colors)
+                </button>
+                <button type="button" onClick={handleGroupMarkedTogether} style={{ padding: '6px 10px', borderRadius: '8px', background: '#3b0764', color: '#fff', border: '1px solid #9333ea', fontSize: '0.72rem', fontWeight: '800', cursor: 'pointer' }}>
+                  🎨 Group Marked as Color Variants
+                </button>
+                <button type="button" onClick={handleSeparateMarked} style={{ padding: '6px 10px', borderRadius: '8px', background: 'rgba(255,255,255,0.08)', color: '#fff', border: 'none', fontSize: '0.72rem', fontWeight: '800', cursor: 'pointer' }}>
+                  ✂️ Separate Marked
+                </button>
+
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginLeft: 'auto', flexWrap: 'wrap' }}>
+                  <input
+                    type="number"
+                    value={bulkGroupPrice}
+                    onChange={(e) => setBulkGroupPrice(e.target.value)}
+                    placeholder="Group ₦ Price"
+                    style={{ width: '105px', padding: '6px 8px', borderRadius: '8px', background: '#050308', border: '1px solid #581c87', color: '#fff', fontSize: '0.74rem' }}
+                  />
+                  <button type="button" onClick={handleApplyGroupPriceToMarked} style={{ padding: '6px 10px', borderRadius: '8px', background: '#581c87', color: '#fff', border: 'none', fontSize: '0.72rem', fontWeight: '800', cursor: 'pointer' }}>
+                    💰 Set Price
+                  </button>
+                  <label style={{ fontSize: '0.7rem', color: '#cbd5e1' }}>Fake +%</label>
+                  <input
+                    type="number"
+                    min={5}
+                    max={100}
+                    value={bulkMarkupPercent}
+                    onChange={(e) => setBulkMarkupPercent(Number(e.target.value) || 25)}
+                    style={{ width: '52px', padding: '6px', borderRadius: '8px', background: '#050308', border: '1px solid rgba(255,255,255,0.15)', color: '#fff', fontSize: '0.74rem' }}
+                  />
+                  <button type="button" disabled={isBulkAiLoading} onClick={handleSmartAiFixMarked} style={{ padding: '6px 12px', borderRadius: '8px', background: 'linear-gradient(135deg, #9333ea, #581c87)', color: '#fff', border: 'none', fontSize: '0.74rem', fontWeight: '900', cursor: 'pointer' }}>
+                    {isBulkAiLoading ? '⏳ Fixing...' : '✨ Smart AI Fix Prices'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {bulkStatus && (
+              <div style={{ marginBottom: '12px', padding: '8px 12px', borderRadius: '8px', background: 'rgba(88,28,135,0.25)', border: '1px solid #581c87', fontSize: '0.78rem', color: '#e9d5ff', fontWeight: '700' }}>
+                {bulkStatus}
+              </div>
+            )}
+
+            {/* Grouped Preview & Marking Grid */}
+            {bulkItems.length > 0 && (() => {
+              const groupsMap: Record<string, BulkPhotoItem[]> = {};
+              bulkItems.forEach(item => {
+                if (!groupsMap[item.groupId]) groupsMap[item.groupId] = [];
+                groupsMap[item.groupId].push(item);
+              });
+              const groupEntries = Object.entries(groupsMap);
+              const markedGroupCount = groupEntries.filter(([, items]) => items.some(i => i.selected)).length;
+
+              return (
+                <>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', maxHeight: '420px', overflowY: 'auto', paddingRight: '4px' }}>
+                    {groupEntries.map(([gid, items], gIdx) => {
+                      const allSelected = items.every(i => i.selected);
+                      const head = items[0];
+                      return (
+                        <div key={gid} style={{ padding: '12px', borderRadius: '14px', background: allSelected ? 'rgba(88,28,135,0.18)' : 'rgba(255,255,255,0.03)', border: allSelected ? '1px solid #9333ea' : '1px solid rgba(255,255,255,0.08)' }}>
+                          <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center', marginBottom: '10px' }}>
+                            <span style={{ fontSize: '0.7rem', fontWeight: '900', background: '#581c87', color: '#fff', padding: '2px 8px', borderRadius: '999px' }}>
+                              Product #{gIdx + 1} • {items.length} Color{items.length > 1 ? 's' : ''}
+                            </span>
+                            {items.map(item => (
+                              <label key={item.id} style={{ position: 'relative', display: 'inline-block', cursor: 'pointer' }}>
+                                <img src={item.dataUrl} alt={item.filename} style={{ width: '56px', height: '56px', objectFit: 'cover', borderRadius: '8px', border: item.selected ? '2px solid #9333ea' : '1px solid rgba(255,255,255,0.2)', opacity: item.selected ? 1 : 0.45 }} />
+                                <input
+                                  type="checkbox"
+                                  checked={item.selected}
+                                  onChange={() => setBulkItems(prev => prev.map(p => p.id === item.id ? { ...p, selected: !p.selected } : p))}
+                                  style={{ position: 'absolute', top: '2px', left: '2px', accentColor: '#9333ea' }}
+                                />
+                                <span style={{ position: 'absolute', bottom: '2px', left: '2px', right: '2px', background: 'rgba(0,0,0,0.75)', color: '#fff', fontSize: '0.55rem', textAlign: 'center', borderRadius: '4px', padding: '1px 2px' }}>
+                                  {item.colorLabel}
+                                </span>
+                              </label>
+                            ))}
+                          </div>
+
+                          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '8px' }}>
+                            <input
+                              type="text"
+                              value={head.title}
+                              onChange={(e) => setBulkItems(prev => prev.map(p => p.groupId === gid ? { ...p, title: e.target.value } : p))}
+                              placeholder="Product Title"
+                              style={{ padding: '7px 10px', borderRadius: '8px', background: '#050308', border: '1px solid rgba(255,255,255,0.15)', color: '#fff', fontSize: '0.8rem' }}
+                            />
+                            <select
+                              value={head.category}
+                              onChange={(e) => setBulkItems(prev => prev.map(p => p.groupId === gid ? { ...p, category: e.target.value } : p))}
+                              style={{ padding: '7px 10px', borderRadius: '8px', background: '#050308', border: '1px solid rgba(255,255,255,0.15)', color: '#fff', fontSize: '0.78rem' }}
+                            >
+                              {categories.filter(c => c !== 'All').map(c => <option key={c} value={c}>{c}</option>)}
+                            </select>
+                            <input
+                              type="number"
+                              value={head.price}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                const fake = val ? String(Math.ceil((Number(val) * (1 + bulkMarkupPercent / 100)) / 500) * 500) : '';
+                                setBulkItems(prev => prev.map(p => p.groupId === gid ? { ...p, price: val, originalPrice: fake } : p));
+                              }}
+                              placeholder="Price (₦)"
+                              style={{ padding: '7px 10px', borderRadius: '8px', background: '#050308', border: '1px solid #581c87', color: '#fff', fontSize: '0.8rem' }}
+                            />
+                            <input
+                              type="number"
+                              value={head.originalPrice}
+                              onChange={(e) => setBulkItems(prev => prev.map(p => p.groupId === gid ? { ...p, originalPrice: e.target.value } : p))}
+                              placeholder="Cancelled Higher ₦"
+                              style={{ padding: '7px 10px', borderRadius: '8px', background: '#050308', border: '1px solid rgba(255,255,255,0.15)', color: '#94a3b8', fontSize: '0.8rem', textDecoration: 'line-through' }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '14px', gap: '10px', flexWrap: 'wrap' }}>
+                    <button type="button" onClick={() => setBulkItems([])} style={{ padding: '10px 16px', borderRadius: '10px', background: 'rgba(255,255,255,0.08)', color: '#fff', border: 'none', fontWeight: '800', fontSize: '0.8rem', cursor: 'pointer' }}>
+                      🗑️ Clear All
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBulkPublishing || markedGroupCount === 0}
+                      onClick={handlePublishBulkItems}
+                      style={{ flex: 1, minWidth: '220px', padding: '12px', borderRadius: '12px', background: 'linear-gradient(135deg, #581c87, #9333ea)', color: '#fff', border: 'none', fontWeight: '900', fontSize: '0.9rem', cursor: isBulkPublishing ? 'wait' : 'pointer', opacity: markedGroupCount === 0 ? 0.5 : 1 }}
+                    >
+                      {isBulkPublishing ? '🚀 Uploading to Store...' : `🚀 Upload ${markedGroupCount} Marked Product${markedGroupCount === 1 ? '' : 's'}`}
+                    </button>
+                  </div>
+                </>
+              );
+            })()}
           </div>
         </div>
       )}
