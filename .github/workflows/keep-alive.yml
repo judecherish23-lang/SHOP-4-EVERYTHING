@@ -1,0 +1,22 @@
+name: Keep Supabase & Site Alive
+
+on:
+  schedule:
+    # Runs every 3 days at 08:00 UTC to prevent Supabase 7-day inactivity pause
+    - cron: '0 8 */3 * *'
+  workflow_dispatch:
+
+jobs:
+  keep-alive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Store Keep-Alive API
+        run: |
+          curl -fsS --max-time 30 "https://shop-4-everything.vercel.app/api/keepalive" || true
+
+      - name: Direct Supabase Keep-Alive Query
+        run: |
+          curl -fsS --max-time 30 \
+            "https://nmfrvwmyvrnpmktkhwaw.supabase.co/rest/v1/products?select=id&limit=1" \
+            -H "apikey: sb_publishable_ni5Ptlzp62tOZ4qK4tKFUg_M6AZNq_5" \
+            -H "Authorization: Bearer sb_publishable_ni5Ptlzp62tOZ4qK4tKFUg_M6AZNq_5"
