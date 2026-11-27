@@ -7,7 +7,7 @@
   "display": "standalone",
   "orientation": "portrait",
   "background_color": "#050308",
-  "theme_color": "#9333ea",
+  "theme_color": "#581c87",
   "icons": [
     {
       "src": "/icon-192.png",

@@ -31,9 +31,9 @@ export async function POST(req: Request) {
     const htmlTemplate = `
       <div style="background-color: #050308; color: #ffffff; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; padding: 40px 20px; margin: 0;">
         <div style="max-width: 600px; margin: 0 auto; background-color: #0d0814; border-radius: 12px; overflow: hidden; border: 1px solid #6b21a8;">
-          <div style="text-align: center; padding: 30px 20px; border-bottom: 2px solid #6b21a8;">
+          <div style="text-align: center; padding: 30px 20px; border-bottom: 2px solid #3b0764;">
             <h1 style="color: #fff; margin: 0; font-size: 24px; font-weight: 800;">${storeName || 'SHOP4EVERYTHING'}</h1>
-            <p style="color: #c084fc; font-size: 13px; font-weight: bold; margin-top: 8px;">OFFICIAL NOTIFICATION</p>
+            <p style="color: #9333ea; font-size: 13px; font-weight: bold; margin-top: 8px;">OFFICIAL NOTIFICATION</p>
           </div>
           <div style="padding: 40px 30px;">
             <h2 style="color: #fff; margin-top: 0; font-size: 20px;">Dear Member,</h2>
@@ -41,7 +41,7 @@ export async function POST(req: Request) {
               ${message ? message.replace(/\n/g, '<br/>') : ''}
             </p>
             <div style="text-align: center; margin-top: 40px;">
-              <a href="${siteUrl}" style="display: inline-block; background-color: #9333ea; color: #ffffff; padding: 16px 32px; text-decoration: none; border-radius: 30px; font-weight: 800; font-size: 14px; text-transform: uppercase;">
+              <a href="${siteUrl}" style="display: inline-block; background-color: #581c87; color: #ffffff; padding: 16px 32px; text-decoration: none; border-radius: 30px; font-weight: 800; font-size: 14px; text-transform: uppercase;">
                 ${buttonText}
               </a>
             </div>
