@@ -178,6 +178,9 @@ const [reviews, setReviews] = useState<Record<number, any[]>>({});
 const [wishlist, setWishlist] = useState<Product[]>([]);
 
   const [storeOrders, setStoreOrders] = useState<any[]>([]);
+  const [seenOrderIds, setSeenOrderIds] = useState<string[]>([]);
+  const [isNotifModalOpen, setIsNotifModalOpen] = useState(false);
+  const [liveOrderToast, setLiveOrderToast] = useState<any | null>(null);
  const [totalVisits, setTotalVisits] = useState(0);
 
   useEffect(() => {
@@ -1267,6 +1270,65 @@ const handleSendMessage = async () => {
 
   const canUserUpload = currentUser?.role === 'admin' || currentUser?.isEligibleToUpload === true;
   const isUserAdmin = currentUser?.role === 'admin';
+  const unreadOrders = isUserAdmin ? storeOrders.filter(o => !seenOrderIds.includes(String(o.id))) : [];
+
+  // Load seen notification IDs for admin & listen for new purchases in real time
+  useEffect(() => {
+    if (!isUserAdmin || !currentUser?.email) return;
+    const storageKey = `shop4everything_seen_orders_${currentUser.email}`;
+    try {
+      const saved = JSON.parse(localStorage.getItem(storageKey) || '[]');
+      if (Array.isArray(saved)) setSeenOrderIds(saved.map(String));
+    } catch {}
+
+    const fetchLatestOrders = async () => {
+      const { data } = await supabase.from('orders').select('*').order('timestamp', { ascending: false });
+      if (data) {
+        setStoreOrders(prev => {
+          const prevIds = new Set(prev.map(o => String(o.id)));
+          const newest = data.find((o: any) => !prevIds.has(String(o.id)));
+          if (prev.length > 0 && newest) {
+            setLiveOrderToast(newest);
+            setTimeout(() => setLiveOrderToast(null), 8000);
+          }
+          return data;
+        });
+      }
+    };
+
+    const channel = supabase
+      .channel('admin-order-alerts')
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'orders' }, (payload) => {
+        const newOrd = payload.new as any;
+        setStoreOrders(prev => (prev.some(o => String(o.id) === String(newOrd.id)) ? prev : [newOrd, ...prev]));
+        setLiveOrderToast(newOrd);
+        setTimeout(() => setLiveOrderToast(null), 8000);
+      })
+      .subscribe();
+
+    const interval = setInterval(fetchLatestOrders, 15000);
+    return () => {
+      clearInterval(interval);
+      supabase.removeChannel(channel);
+    };
+  }, [isUserAdmin, currentUser?.email]);
+
+  const markOrderSeen = (orderId: string | number) => {
+    if (!currentUser?.email) return;
+    const idStr = String(orderId);
+    setSeenOrderIds(prev => {
+      const next = prev.includes(idStr) ? prev : [...prev, idStr];
+      localStorage.setItem(`shop4everything_seen_orders_${currentUser.email}`, JSON.stringify(next));
+      return next;
+    });
+  };
+
+  const markAllOrdersSeen = () => {
+    if (!currentUser?.email) return;
+    const allIds = storeOrders.map(o => String(o.id));
+    setSeenOrderIds(allIds);
+    localStorage.setItem(`shop4everything_seen_orders_${currentUser.email}`, JSON.stringify(allIds));
+  };
 
   const dashboardMenu = [
     { id: 'overview', label: 'Overview', icon: '📊' },
@@ -1381,6 +1443,21 @@ const handleSendMessage = async () => {
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              {isUserAdmin && (
+                <button
+                  type="button"
+                  onClick={() => setIsNotifModalOpen(true)}
+                  style={{ position: 'relative', background: 'rgba(88,28,135,0.28)', color: '#fff', border: '1px solid #581c87', padding: '8px 12px', borderRadius: '30px', fontWeight: '900', fontSize: '0.8rem', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '5px' }}
+                  title="Admin Purchase Notifications"
+                >
+                  <span>🔔</span>
+                  {unreadOrders.length > 0 && (
+                    <span style={{ background: '#9333ea', color: '#fff', borderRadius: '999px', padding: '1px 7px', fontSize: '0.72rem', fontWeight: '900' }}>
+                      {unreadOrders.length}
+                    </span>
+                  )}
+                </button>
+              )}
               {canUserUpload && (
                 <button onClick={() => setIsUploadOpen(true)} style={{ background: 'linear-gradient(135deg, #9333ea, #6b21a8)', color: '#000', border: 'none', padding: '8px 14px', borderRadius: '30px', fontWeight: '900', fontSize: '0.78rem', cursor: 'pointer' }}>➕ Upload Item</button>
               )}
@@ -2385,14 +2462,34 @@ const handleSendMessage = async () => {
                 }
 
                 // Save order to Supabase database in background
+                const buyerEmail = currentUser?.email || 'guest@shop4everything.com';
+                const itemsSummary = itemsToPay.map(i => `${i.product.title} x${i.quantity}`).join(', ');
                 const orderPayload = {
-                  customer_name: currentUser?.email || 'Guest',
-                  email: currentUser?.email || 'guest@shop4everything.com',
-                  service: itemsToPay.map(i => `${i.product.title} x${i.quantity}`).join(', '),
+                  customer_name: buyerEmail,
+                  email: buyerEmail,
+                  service: itemsSummary,
                   price: grandTotal,
                   status: 'Pending'
                 };
-                supabase.from('orders').insert([orderPayload]).then();
+                supabase.from('orders').insert([orderPayload]).select().single().then(({ data }) => {
+                  if (data) setStoreOrders(prev => [data, ...prev]);
+                });
+
+                // Notify all admins via Email in background
+                const itemsDetailLines = itemsToPay
+                  .map(i => `• ${i.product.title} (Qty: ${i.quantity}) — ${settings.currencySymbol}${(i.product.price * i.quantity).toLocaleString()}`)
+                  .join('\n');
+                fetch('/api/send-email', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    to: adminEmails,
+                    subject: `🛒 New Purchase Alert! (${settings.currencySymbol}${grandTotal.toLocaleString()}) - ${buyerEmail}`,
+                    message: `A customer just completed a purchase on ${settings.storeName}!\n\nBuyer: ${buyerEmail}\nTotal Paid: ${settings.currencySymbol}${grandTotal.toLocaleString()}\nTime: ${new Date().toLocaleString()}\n\nItems Purchased:\n${itemsDetailLines}\n\nOpen the Admin Dashboard to view live cart & order details.`,
+                    type: 'order_alert',
+                    storeName: settings.storeName
+                  })
+                }).catch(() => {});
 
                 // Close the modals
                 setIsCheckoutModalOpen(false);
@@ -2781,6 +2878,86 @@ const handleSendMessage = async () => {
             >
               Send
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* ===== ADMIN REAL-TIME PURCHASE TOAST ===== */}
+      {isUserAdmin && liveOrderToast && (
+        <div style={{ position: 'fixed', top: '76px', right: '16px', zIndex: 1300, maxWidth: '340px', background: '#0d0814', border: '1px solid #9333ea', borderRadius: '14px', padding: '12px 14px', boxShadow: '0 10px 30px rgba(88,28,135,0.45)', color: '#fff' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+            <span style={{ fontSize: '0.78rem', fontWeight: '900', color: '#9333ea' }}>🔔 NEW PURCHASE ALERT</span>
+            <button type="button" onClick={() => setLiveOrderToast(null)} style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', fontSize: '0.9rem' }}>✕</button>
+          </div>
+          <div style={{ fontSize: '0.8rem', fontWeight: '700' }}>{liveOrderToast.email || liveOrderToast.customer_name}</div>
+          <div style={{ fontSize: '0.75rem', color: '#cbd5e1', marginTop: '2px' }}>{liveOrderToast.service}</div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '8px' }}>
+            <strong style={{ color: '#9333ea', fontSize: '0.85rem' }}>{settings.currencySymbol}{Number(liveOrderToast.price || 0).toLocaleString()}</strong>
+            <button
+              type="button"
+              onClick={() => {
+                markOrderSeen(liveOrderToast.id);
+                setLiveOrderToast(null);
+                setIsNotifModalOpen(true);
+              }}
+              style={{ background: '#581c87', color: '#fff', border: 'none', borderRadius: '8px', padding: '4px 10px', fontSize: '0.72rem', fontWeight: '800', cursor: 'pointer' }}
+            >
+              View
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ===== ADMIN PURCHASE NOTIFICATIONS MODAL ===== */}
+      {isNotifModalOpen && isUserAdmin && (
+        <div style={{ position: 'fixed', inset: 0, zIndex: 1250, background: 'rgba(0,0,0,0.85)', backdropFilter: 'blur(8px)', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '16px' }}>
+          <div className="glass-card" style={{ width: '100%', maxWidth: '480px', maxHeight: '85vh', overflowY: 'auto', padding: '22px', background: '#0d0814', border: '1px solid #581c87' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+              <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: '900', color: '#9333ea' }}>🔔 Purchase Notifications ({unreadOrders.length} Unread)</h3>
+              <button type="button" onClick={() => setIsNotifModalOpen(false)} style={{ background: 'none', border: 'none', color: '#fff', fontSize: '1.2rem', cursor: 'pointer' }}>✕</button>
+            </div>
+
+            {unreadOrders.length > 0 && (
+              <button
+                type="button"
+                onClick={markAllOrdersSeen}
+                style={{ width: '100%', marginBottom: '12px', padding: '8px', borderRadius: '8px', background: '#3b0764', color: '#fff', border: '1px solid #581c87', fontSize: '0.78rem', fontWeight: '800', cursor: 'pointer' }}
+              >
+                ✓ Mark All as Read
+              </button>
+            )}
+
+            {storeOrders.length === 0 ? (
+              <p style={{ fontSize: '0.85rem', color: '#94a3b8', textAlign: 'center', margin: '20px 0' }}>No purchase notifications yet.</p>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                {storeOrders.slice(0, 25).map((ord) => {
+                  const isUnread = !seenOrderIds.includes(String(ord.id));
+                  return (
+                    <div key={ord.id} style={{ padding: '12px', borderRadius: '12px', background: isUnread ? 'rgba(88,28,135,0.22)' : 'rgba(255,255,255,0.03)', border: isUnread ? '1px solid #9333ea' : '1px solid rgba(255,255,255,0.08)' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' }}>
+                        <span style={{ fontSize: '0.8rem', fontWeight: '900', color: '#fff' }}>{ord.email || ord.customer_name || 'Customer'}</span>
+                        {isUnread && <span style={{ fontSize: '0.65rem', fontWeight: '900', background: '#581c87', color: '#fff', padding: '2px 7px', borderRadius: '999px' }}>NEW</span>}
+                      </div>
+                      <div style={{ fontSize: '0.78rem', color: '#cbd5e1', marginTop: '4px' }}>{ord.service || 'Order items'}</div>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '8px', fontSize: '0.74rem', color: '#94a3b8' }}>
+                        <span>{new Date(ord.timestamp || ord.created_at).toLocaleString()}</span>
+                        <strong style={{ color: '#9333ea', fontSize: '0.85rem' }}>{settings.currencySymbol}{Number(ord.price || ord.grand_total || 0).toLocaleString()}</strong>
+                      </div>
+                      {isUnread && (
+                        <button
+                          type="button"
+                          onClick={() => markOrderSeen(ord.id)}
+                          style={{ marginTop: '8px', background: 'rgba(5,3,8,0.8)', color: '#fff', border: '1px solid #581c87', borderRadius: '6px', padding: '4px 10px', fontSize: '0.7rem', fontWeight: '800', cursor: 'pointer' }}
+                        >
+                          ✓ Mark Read
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       )}

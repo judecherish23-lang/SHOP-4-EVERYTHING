@@ -25,7 +25,13 @@ export async function POST(req: Request) {
       },
     });
 
-    const buttonText = type === 'welcome' ? 'COMPLETE YOUR REGISTRATION' : 'VIEW LATEST UPDATES';
+    const buttonText =
+      type === 'welcome'
+        ? 'COMPLETE YOUR REGISTRATION'
+        : type === 'order_alert'
+          ? 'OPEN ADMIN DASHBOARD'
+          : 'VIEW LATEST UPDATES';
+    const greetingText = type === 'order_alert' ? 'Dear Admin,' : 'Dear Member,';
     const siteUrl = 'https://shop-4-everything.vercel.app';
 
     const htmlTemplate = `
@@ -33,10 +39,10 @@ export async function POST(req: Request) {
         <div style="max-width: 600px; margin: 0 auto; background-color: #0d0814; border-radius: 12px; overflow: hidden; border: 1px solid #6b21a8;">
           <div style="text-align: center; padding: 30px 20px; border-bottom: 2px solid #3b0764;">
             <h1 style="color: #fff; margin: 0; font-size: 24px; font-weight: 800;">${storeName || 'SHOP4EVERYTHING'}</h1>
-            <p style="color: #9333ea; font-size: 13px; font-weight: bold; margin-top: 8px;">OFFICIAL NOTIFICATION</p>
+            <p style="color: #9333ea; font-size: 13px; font-weight: bold; margin-top: 8px;">${type === 'order_alert' ? 'NEW PURCHASE ALERT' : 'OFFICIAL NOTIFICATION'}</p>
           </div>
           <div style="padding: 40px 30px;">
-            <h2 style="color: #fff; margin-top: 0; font-size: 20px;">Dear Member,</h2>
+            <h2 style="color: #fff; margin-top: 0; font-size: 20px;">${greetingText}</h2>
             <p style="color: #e9d5ff; font-size: 16px; line-height: 1.6; margin-bottom: 30px;">
               ${message ? message.replace(/\n/g, '<br/>') : ''}
             </p>
