@@ -217,15 +217,7 @@ export default function Home() {
   // --- STATE ---
   const adminEmails = ['darlingjude9@gmail.com', 'judecherish233@gmail.com'];
   
-  const [products, setProducts] = useState<Product[]>(() => {
-    if (typeof window !== 'undefined') {
-      const cached = localStorage.getItem('shop4everything_products_cache');
-      if (cached) {
-        try { return JSON.parse(cached); } catch (e) {}
-      }
-    }
-    return [];
-  });
+  const [products, setProducts] = useState<Product[]>([]);
   const [cart, setCart] = useState<CartItem[]>([]);
   const [registeredUsers, setRegisteredUsers] = useState<User[]>([]);
   const [broadcasts, setBroadcasts] = useState<BroadcastEntry[]>([]);
@@ -332,13 +324,14 @@ const [tickerEditText, setTickerEditText] = useState('');
     return () => clearInterval(timer);
   }, [billboardAds.length]);
 
-  const [isDark, setIsDark] = useState(() => {
-    if (typeof window !== 'undefined') {
-      const savedTheme = localStorage.getItem('shop4everything_theme');
-      if (savedTheme) return savedTheme === 'dark';
+  const [isDark, setIsDark] = useState(true);
+
+  useEffect(() => {
+    const savedTheme = localStorage.getItem('shop4everything_theme');
+    if (savedTheme === 'light') {
+      setIsDark(false);
     }
-    return true; // Default to dark mode
-  });
+  }, []);
 
   useEffect(() => {
     const themeName = isDark ? 'dark' : 'light';
@@ -703,17 +696,61 @@ const handleSendMessage = async () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // --- LOCAL CACHE, PERSISTENCE & PWA ---
+  // --- LOCAL CACHE, VERIFIED SUPABASE SESSION & PWA ---
   useEffect(() => {
+    const cachedProds = localStorage.getItem('shop4everything_products_cache');
+    if (cachedProds) {
+      try {
+        const parsed = JSON.parse(cachedProds);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setProducts(prev => (prev.length === 0 ? parsed : prev));
+        }
+      } catch (e) {}
+    }
+
     const savedCart = localStorage.getItem('shop4everything_cart');
     if (savedCart) {
       try { setCart(JSON.parse(savedCart)); } catch (e) {}
     }
 
-    const rememberedUser = localStorage.getItem('shop4everything_user') || sessionStorage.getItem('shop4everything_user');
-    if (rememberedUser) {
-      try { setCurrentUser(JSON.parse(rememberedUser)); } catch (e) {}
-    }
+    const syncVerifiedSession = async () => {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (session?.user?.email) {
+        const emailClean = session.user.email.toLowerCase();
+        const isAdmin = adminEmails.includes(emailClean);
+        const { data: existingUser } = await supabase
+          .from('store_users')
+          .select('*')
+          .eq('email', emailClean)
+          .maybeSingle();
+
+        const verifiedUser: User = {
+          email: emailClean,
+          role: isAdmin ? 'admin' : ((existingUser as any)?.role || 'buyer'),
+          isEligibleToUpload: isAdmin || Boolean((existingUser as any)?.isEligibleToUpload)
+        };
+        setCurrentUser(verifiedUser);
+        if ((existingUser as any)?.wishlist) {
+          setWishlist((existingUser as any).wishlist);
+        }
+        localStorage.setItem('shop4everything_user', JSON.stringify(verifiedUser));
+      } else {
+        // Clear stale cached user if there is no active Supabase Auth session (prevents RLS upload failures)
+        localStorage.removeItem('shop4everything_user');
+        sessionStorage.removeItem('shop4everything_user');
+        setCurrentUser(null);
+      }
+    };
+
+    syncVerifiedSession();
+
+    const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (!session?.user?.email) {
+        localStorage.removeItem('shop4everything_user');
+        sessionStorage.removeItem('shop4everything_user');
+        setCurrentUser(null);
+      }
+    });
 
     const isStandalone = window.matchMedia('(display-mode: standalone)').matches || 
                          Boolean((window.navigator as Navigator & { standalone?: boolean }).standalone);
@@ -727,6 +764,10 @@ const handleSendMessage = async () => {
         setShowInstallCard(false);
       }
     }
+
+    return () => {
+      authListener?.subscription?.unsubscribe();
+    };
   }, []);
 
   useEffect(() => {
@@ -1043,8 +1084,28 @@ const handleSendMessage = async () => {
     }
   };
 
+  // Verify active Supabase Auth session before any admin/upload database write
+  const ensureAuthenticatedSession = async (): Promise<boolean> => {
+    const { data: { session } } = await supabase.auth.getSession();
+    if (session?.user?.email) return true;
+
+    const { data: refreshed } = await supabase.auth.refreshSession();
+    if (refreshed?.session?.user?.email) return true;
+
+    setAuthFeedback({
+      type: 'error',
+      message: 'Your login session expired or is not verified with the database. Please sign in again to upload.'
+    });
+    setAuthMode('login');
+    setIsLoginOpen(true);
+    alert('Your admin session expired. Please sign in again with your email and password to upload.');
+    return false;
+  };
+
   const handleAddNewProduct = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!(await ensureAuthenticatedSession())) return;
+
     const parsedPrice = Number(newPrice);
     const parsedOriginalPrice = Number(newOriginalPrice);
 
@@ -1076,7 +1137,14 @@ const handleSendMessage = async () => {
     };
 
     const { data, error } = await supabase.from('products').insert([newItem]).select();
-    if (error) { alert('Upload error: ' + error.message); return; }
+    if (error) {
+      if (error.message.toLowerCase().includes('row-level security')) {
+        alert('Upload blocked by database security: Please log out and log back in with your admin email & password.');
+      } else {
+        alert('Upload error: ' + error.message);
+      }
+      return;
+    }
 
     if (data) setProducts(prev => [data[0] as Product, ...prev]);
 
@@ -1096,9 +1164,17 @@ const handleSendMessage = async () => {
  const handleSaveEditProduct = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingProduct) return;
+    if (!(await ensureAuthenticatedSession())) return;
 
-    const primaryImg = editImagesList[0] || editImageFile || editingProduct.image;
-    const allImages = editImagesList.length > 0 ? editImagesList : [primaryImg];
+    const rawList = editImagesList.length > 0 ? editImagesList : [editImageFile || editingProduct.image];
+    const uploadedUrls: string[] = [];
+    for (let i = 0; i < rawList.length; i++) {
+      const url = await uploadBase64ToStorage(rawList[i], `edit-${editingProduct.id}-${Date.now()}-${i}`);
+      uploadedUrls.push(url);
+    }
+
+    const primaryImg = uploadedUrls[0] || editingProduct.image;
+    const allImages = uploadedUrls.length > 0 ? uploadedUrls : [primaryImg];
 
     const updatedItem = {
       title: editTitle,
@@ -1121,11 +1197,14 @@ const handleSendMessage = async () => {
 
   const handleDeleteProduct = async (productId: number) => {
     if (confirm('Are you sure you want to completely delete this item?')) {
+      if (!(await ensureAuthenticatedSession())) return;
       const { error } = await supabase.from('products').delete().eq('id', productId);
-      if (!error) {
-        setProducts(prev => prev.filter(p => p.id !== productId));
-        setCart(prev => prev.filter(i => i.product.id !== productId));
+      if (error) {
+        alert('Delete error: ' + error.message);
+        return;
       }
+      setProducts(prev => prev.filter(p => p.id !== productId));
+      setCart(prev => prev.filter(i => i.product.id !== productId));
     }
   };
 
@@ -1356,6 +1435,8 @@ const handleSendMessage = async () => {
       return;
     }
 
+    if (!(await ensureAuthenticatedSession())) return;
+
     setIsBulkPublishing(true);
     setBulkStatus(`🚀 Uploading ${groups.length} grouped products to store...`);
     try {
@@ -1384,7 +1465,11 @@ const handleSendMessage = async () => {
 
       const { data, error } = await supabase.from('products').insert(rowsToInsert).select();
       if (error) {
-        alert('Bulk upload error: ' + error.message);
+        if (error.message.toLowerCase().includes('row-level security')) {
+          alert('Bulk upload blocked by database security: Please log out and sign back in with your admin email & password, or ensure Supabase RLS allows both admin emails.');
+        } else {
+          alert('Bulk upload error: ' + error.message);
+        }
         return;
       }
       if (data) {
@@ -1522,11 +1607,14 @@ const handleSendMessage = async () => {
 };
 
   const handleSaveSettings = async () => {
+    if (!(await ensureAuthenticatedSession())) return;
     if (!settings.id) {
-      const { data } = await supabase.from('store_settings').insert([settings]).select().single();
+      const { data, error } = await supabase.from('store_settings').insert([settings]).select().single();
+      if (error) { alert('Settings error: ' + error.message); return; }
       if (data) setSettings(data as StoreSettings);
     } else {
-      await supabase.from('store_settings').update(settings).eq('id', settings.id);
+      const { error } = await supabase.from('store_settings').update(settings).eq('id', settings.id);
+      if (error) { alert('Settings error: ' + error.message); return; }
     }
     setBroadcastStatus('Global settings saved successfully!');
     setTimeout(() => setBroadcastStatus(''), 3000);
@@ -1534,6 +1622,9 @@ const handleSendMessage = async () => {
 
   // --- ADMIN BILLBOARD ADS HANDLERS (MAX 4) ---
   const persistBillboardAds = async (updatedAds: { id: string; image: string; title?: string; subtitle?: string }[]) => {
+    if (!(await ensureAuthenticatedSession())) {
+      throw new Error('Admin login session expired. Please sign in again.');
+    }
     const payload = {
       subject: '__BILLBOARD_ADS__',
       message: JSON.stringify(updatedAds.slice(0, 4)),

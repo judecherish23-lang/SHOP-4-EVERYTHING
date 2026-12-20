@@ -35,11 +35,11 @@ DROP POLICY IF EXISTS "Allow users to add reviews" ON reviews;
 CREATE POLICY "Allow public read on products" ON products 
     FOR SELECT TO public USING (true);
 
--- Allow only the two authorized admins to write/edit/delete products
+-- Allow only the two authorized admins to write/edit/delete products (case-insensitive email check)
 CREATE POLICY "Allow admin write on products" ON products 
     FOR ALL TO authenticated 
-    USING (auth.jwt() ->> 'email' IN ('darlingjude9@gmail.com', 'judecherish233@gmail.com'))
-    WITH CHECK (auth.jwt() ->> 'email' IN ('darlingjude9@gmail.com', 'judecherish233@gmail.com'));
+    USING (lower(coalesce(auth.jwt() ->> 'email', '')) IN ('darlingjude9@gmail.com', 'judecherish233@gmail.com'))
+    WITH CHECK (lower(coalesce(auth.jwt() ->> 'email', '')) IN ('darlingjude9@gmail.com', 'judecherish233@gmail.com'));
 
 -- ==========================================
 --  2. STORE_SETTINGS SECURITY POLICIES
